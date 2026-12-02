@@ -47,6 +47,13 @@ func (ti *TraderIntegration) attachProtectionIncident(a *notifier.Alert, cycle *
 	if ti.store == nil {
 		return false
 	}
+	if !recovery {
+		// A cross long without a venue liquidation price has nothing to guard
+		// yet; it is re-evaluated continuously and never emailed.
+		if current, err := ti.store.CopyTrade().GetCopyGuardCycle(cycle.ID); err == nil && current.ProtectionError == errLiquidationPriceNotReported.Error() {
+			return false
+		}
+	}
 	if !recovery && ti.confirmCopyGuardFollowerAbsent(cycle) {
 		return false
 	}

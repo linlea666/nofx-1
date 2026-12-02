@@ -1,13 +1,28 @@
 package copytrade
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"nofx/decision"
 	"nofx/store"
 	"nofx/trader"
 )
+
+// A cross-margin long whose venue reports no liquidation price could only be
+// liquidated below zero, so there is no level to guard yet. It stays UNKNOWN
+// and keeps being re-evaluated (a price appears once account equity falls),
+// but it is logged quietly and never emailed. Shorts always have a liquidation
+// price, so a missing one there is still reported as missing data.
+const liquidationPriceNotReportedEvent = "LIQUIDATION_PRICE_NOT_REPORTED"
+
+var errLiquidationPriceNotReported = errors.New("交易所未提供强平价（全仓多单，当前价格下无强平风险），持续复查中")
+
+func liquidationPriceNotReported(side SideType, marginMode string, liquidation, mark float64) bool {
+	return side == SideLong && strings.EqualFold(marginMode, "cross") && liquidation == 0 && !invalidPositive(mark)
+}
 
 func liquidationOnly(cfg *CopyConfig) bool {
 	return cfg != nil && !cfg.RiskStopLossEnabled && cfg.RiskLiquidationGuardEnabled
@@ -31,6 +46,14 @@ func (ti *TraderIntegration) refreshLiquidationOnly(dec *decision.Decision, cycl
 	inst, err := resolver.ResolveExecutionInstrument(dec.Symbol)
 	if err != nil || inst == nil {
 		pending(fmt.Errorf("execution precision unavailable: %v", err))
+		return
+	}
+	marginMode := getStringField(pos, "mgnMode", "marginMode")
+	if marginMode == "" {
+		marginMode = cycle.MarginMode
+	}
+	if liquidationPriceNotReported(side, marginMode, liq, mark.Price) {
+		ti.markProtectionIssue(cycle, store.CopyGuardProtectionUnknown, liquidationPriceNotReportedEvent, errLiquidationPriceNotReported, cycle.ProtectionCoverage, false)
 		return
 	}
 	if invalidPositive(liq) || invalidPositive(mark.Price) || (side == SideLong && liq > mark.Price) || (side == SideShort && liq < mark.Price) {

@@ -9642,8 +9642,16 @@ func (ti *TraderIntegration) markProtectionIssue(cycle *store.CopyGuardCycle, st
 	// （实盘 cycle 27 积累了 3000+ 条重复 PROTECTION_COVERAGE_LOW）。
 	// 健康状态照常每轮更新，只有"同 cycle + 同事件类型 + 同错误"的重复
 	// 事件在 60 秒内只落一条；错误内容变化时立即记录。
-	if ti.shouldRecordProtectionEvent(cycle.ID, eventType, message) {
+	recorded := ti.shouldRecordProtectionEvent(cycle.ID, eventType, message)
+	if recorded {
 		_ = ti.store.CopyTrade().SaveCopyGuardEvent(&store.CopyGuardEvent{CycleID: cycle.ID, TraderID: ti.traderID, Type: eventType, Metadata: metadata})
+	}
+	if eventType == liquidationPriceNotReportedEvent {
+		// Not a failure: log at most once per dedupe window, never as an error.
+		if recorded {
+			logger.Infof("ℹ️ [%s] Copy Guard 强平保护待命 | cycle=%d posId=%s %s %s | %s", ti.traderID, cycle.ID, cycle.LeaderPosID, cycle.Symbol, cycle.Side, message)
+		}
+		return
 	}
 	logger.Errorf("❌ [%s] Copy Guard protection %s | cycle=%d posId=%s %s %s coverage=%.2f%% error=%s", ti.traderID, status, cycle.ID, cycle.LeaderPosID, cycle.Symbol, cycle.Side, coverage*100, message)
 	// 首次失败只记日志+事件，不发邮件：自动重试大多能在数轮内自愈；
