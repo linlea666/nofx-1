@@ -42,7 +42,10 @@ type CopyTradeConfig struct {
 	MaxTradeWarn                  float64                        `json:"max_trade_warn"`   // 大额预警阈值 (0=不预警)
 	CopyCatchupWindowSeconds      int                            `json:"copy_catchup_window_seconds"`
 	CopyCatchupMaxAdverseBPS      float64                        `json:"copy_catchup_max_adverse_bps"`
-	Enabled                       bool                           `json:"enabled"` // 是否启用
+	// CopyFixedLeverage is the order leverage when SyncLeverage is off, and the
+	// fallback when the leader's leverage is unknown.
+	CopyFixedLeverage int  `json:"copy_fixed_leverage"`
+	Enabled           bool `json:"enabled"` // 是否启用
 
 	// Binance Web 私有接口凭证（仅 ProviderType=binance 时使用，明文存储）
 	BinanceP20T        string `json:"binance_p20t,omitempty"`       // 登录 cookie p20t
@@ -194,6 +197,15 @@ type CopyTradeConfig struct {
 // 一半以上"就不再挂单。
 const DefaultMinStopATRRatio = 1.0
 
+// Copy order leverage when the leader's leverage is not synced. Sizing follows
+// the leader's notional/equity ratio, so leverage only changes margin usage;
+// the venue may cap it lower per instrument.
+const (
+	DefaultCopyFixedLeverage = 10
+	MinCopyFixedLeverage     = 1
+	MaxCopyFixedLeverage     = 50
+)
+
 // FillRiskDefaults 为零值字段填充默认值
 // 调用时机：从数据库读出后立即调用，或前端未传字段时
 // 设计目的：保证旧库（ALTER TABLE 后字段为 0/false/""）也能跑出合理默认行为
@@ -209,6 +221,9 @@ func (c *CopyTradeConfig) FillRiskDefaults() {
 	}
 	if c.CopyCatchupMaxAdverseBPS <= 0 {
 		c.CopyCatchupMaxAdverseBPS = 20
+	}
+	if c.CopyFixedLeverage <= 0 {
+		c.CopyFixedLeverage = DefaultCopyFixedLeverage
 	}
 	if c.BinanceSourceMode == "" {
 		c.BinanceSourceMode = "copy_management"
@@ -330,6 +345,7 @@ func NewCopyGuardDefaults() *CopyTradeConfig {
 		MinTradeWarn:                   12,
 		CopyCatchupWindowSeconds:       60,
 		CopyCatchupMaxAdverseBPS:       20,
+		CopyFixedLeverage:              DefaultCopyFixedLeverage,
 		RiskStopLossEnabled:            true,
 		RiskLiquidationGuardEnabled:    true,
 		FollowExitPolicyVersion:        2,
@@ -491,6 +507,7 @@ func (s *CopyTradeStore) initTables() error {
 			max_trade_warn REAL DEFAULT 0,
 			copy_catchup_window_seconds INTEGER DEFAULT 60,
 			copy_catchup_max_adverse_bps REAL DEFAULT 20,
+			copy_fixed_leverage INTEGER DEFAULT 10,
 			enabled BOOLEAN DEFAULT 0,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -527,6 +544,7 @@ func (s *CopyTradeStore) initTables() error {
 		{"copy_trade_configs", "source_generation", "INTEGER DEFAULT 1"},
 		{"copy_trade_configs", "copy_catchup_window_seconds", "INTEGER DEFAULT 60"},
 		{"copy_trade_configs", "copy_catchup_max_adverse_bps", "REAL DEFAULT 20"},
+		{"copy_trade_configs", "copy_fixed_leverage", "INTEGER DEFAULT 10"},
 		{"copy_trade_configs", "risk_stop_loss_enabled", "INTEGER DEFAULT 1"},
 		{"copy_trade_configs", "risk_liquidation_guard_enabled", "INTEGER NOT NULL DEFAULT 1"},
 		{"copy_trade_configs", "follow_exit_policy_version", "INTEGER NOT NULL DEFAULT 2"},
@@ -565,16 +583,16 @@ func (s *CopyTradeStore) Create(config *CopyTradeConfig) error {
 		INSERT INTO copy_trade_configs 
 			(trader_id, provider_type, leader_id, copy_ratio, sync_leverage, sync_margin_mode, 
 			 min_trade_warn, max_trade_warn, copy_catchup_window_seconds, copy_catchup_max_adverse_bps,
-			 enabled, binance_p20t, binance_csrf_token,
+			 copy_fixed_leverage, enabled, binance_p20t, binance_csrf_token,
 			 binance_source_mode, binance_top_trader_id, source_generation,
 			 risk_stop_loss_enabled, risk_account_pct, risk_atr_multiplier,
 			 risk_atr_timeframe, risk_leverage_fallback, risk_leverage_max_loss,
 			 risk_margin_stop_migration_version,
 			 risk_reentry_enabled, risk_reentry_ratio, risk_manual_reentry_enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, config.TraderID, config.ProviderType, config.LeaderID, config.CopyRatio,
 		config.SyncLeverage, config.SyncMarginMode, config.MinTradeWarn, config.MaxTradeWarn,
-		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS, config.Enabled,
+		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS, config.CopyFixedLeverage, config.Enabled,
 		config.BinanceP20T, config.BinanceCSRFToken, config.BinanceSourceMode,
 		config.BinanceTopTraderID, config.SourceGeneration,
 		config.RiskStopLossEnabled, config.RiskAccountPct, config.RiskATRMultiplier,
@@ -615,6 +633,7 @@ func (s *CopyTradeStore) Update(config *CopyTradeConfig) error {
 			max_trade_warn = ?,
 			copy_catchup_window_seconds = ?,
 			copy_catchup_max_adverse_bps = ?,
+			copy_fixed_leverage = ?,
 			enabled = ?,
 			binance_p20t = ?,
 			binance_csrf_token = ?,
@@ -634,7 +653,7 @@ func (s *CopyTradeStore) Update(config *CopyTradeConfig) error {
 		WHERE trader_id = ?
 	`, config.ProviderType, config.LeaderID, config.CopyRatio,
 		config.SyncLeverage, config.SyncMarginMode, config.MinTradeWarn, config.MaxTradeWarn,
-		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS,
+		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS, config.CopyFixedLeverage,
 		config.Enabled, config.BinanceP20T, config.BinanceCSRFToken,
 		config.BinanceSourceMode, config.BinanceTopTraderID, config.SourceGeneration,
 		config.RiskStopLossEnabled, config.RiskAccountPct, config.RiskATRMultiplier,
@@ -681,13 +700,13 @@ func (s *CopyTradeStore) upsert(config *CopyTradeConfig, profileDefaulted bool) 
 		INSERT INTO copy_trade_configs 
 			(trader_id, provider_type, leader_id, copy_ratio, sync_leverage, sync_margin_mode, 
 			 min_trade_warn, max_trade_warn, copy_catchup_window_seconds, copy_catchup_max_adverse_bps,
-			 enabled, binance_p20t, binance_csrf_token,
+			 copy_fixed_leverage, enabled, binance_p20t, binance_csrf_token,
 			 binance_source_mode, binance_top_trader_id, source_generation,
 			 risk_stop_loss_enabled, risk_account_pct, risk_atr_multiplier,
 			 risk_atr_timeframe, risk_leverage_fallback, risk_leverage_max_loss,
 			 risk_margin_stop_migration_version,
 			 risk_reentry_enabled, risk_reentry_ratio, risk_manual_reentry_enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(trader_id) DO UPDATE SET
 			provider_type = excluded.provider_type,
 			leader_id = excluded.leader_id,
@@ -698,6 +717,7 @@ func (s *CopyTradeStore) upsert(config *CopyTradeConfig, profileDefaulted bool) 
 			max_trade_warn = excluded.max_trade_warn,
 			copy_catchup_window_seconds = excluded.copy_catchup_window_seconds,
 			copy_catchup_max_adverse_bps = excluded.copy_catchup_max_adverse_bps,
+			copy_fixed_leverage = excluded.copy_fixed_leverage,
 			enabled = excluded.enabled,
 			binance_p20t = excluded.binance_p20t,
 			binance_csrf_token = excluded.binance_csrf_token,
@@ -716,7 +736,7 @@ func (s *CopyTradeStore) upsert(config *CopyTradeConfig, profileDefaulted bool) 
 			risk_manual_reentry_enabled = excluded.risk_manual_reentry_enabled
 	`, config.TraderID, config.ProviderType, config.LeaderID, config.CopyRatio,
 		config.SyncLeverage, config.SyncMarginMode, config.MinTradeWarn, config.MaxTradeWarn,
-		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS, config.Enabled,
+		config.CopyCatchupWindowSeconds, config.CopyCatchupMaxAdverseBPS, config.CopyFixedLeverage, config.Enabled,
 		config.BinanceP20T, config.BinanceCSRFToken, config.BinanceSourceMode,
 		config.BinanceTopTraderID, config.SourceGeneration,
 		config.RiskStopLossEnabled, config.RiskAccountPct, config.RiskATRMultiplier,
@@ -775,6 +795,7 @@ const copyTradeConfigSelectColumns = `
 	min_trade_warn, max_trade_warn,
 	COALESCE(copy_catchup_window_seconds, 60) AS copy_catchup_window_seconds,
 	COALESCE(copy_catchup_max_adverse_bps, 20) AS copy_catchup_max_adverse_bps,
+	COALESCE(copy_fixed_leverage, 10) AS copy_fixed_leverage,
 	enabled,
 	COALESCE(binance_p20t, '') AS binance_p20t,
 	COALESCE(binance_csrf_token, '') AS binance_csrf_token,
@@ -805,7 +826,7 @@ func scanCopyTradeConfig(scanner interface {
 	err := scanner.Scan(
 		&config.TraderID, &config.ProviderType, &config.LeaderID, &config.CopyRatio,
 		&config.SyncLeverage, &config.SyncMarginMode, &config.MinTradeWarn, &config.MaxTradeWarn,
-		&config.CopyCatchupWindowSeconds, &config.CopyCatchupMaxAdverseBPS,
+		&config.CopyCatchupWindowSeconds, &config.CopyCatchupMaxAdverseBPS, &config.CopyFixedLeverage,
 		&config.Enabled, &p20t, &csrf, &config.BinanceSourceMode,
 		&config.BinanceTopTraderID, &config.SourceGeneration,
 		&config.RiskStopLossEnabled, &config.RiskAccountPct, &config.RiskATRMultiplier,

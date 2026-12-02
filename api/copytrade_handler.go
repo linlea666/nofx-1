@@ -1368,6 +1368,7 @@ type CopyTradeConfigRequest struct {
 	MaxTradeWarn                  float64                              `json:"max_trade_warn"`
 	CopyCatchupWindowSeconds      *int                                 `json:"copy_catchup_window_seconds,omitempty"`
 	CopyCatchupMaxAdverseBPS      *float64                             `json:"copy_catchup_max_adverse_bps,omitempty"`
+	CopyFixedLeverage             *int                                 `json:"copy_fixed_leverage,omitempty"`
 	Enabled                       bool                                 `json:"enabled"`
 	// 复制当前仓位：手选仓位可接受的最大价格劣势（%）
 	CopyCurrentManualMaxDisadvantagePct *float64 `json:"copy_current_manual_max_disadvantage_pct,omitempty"`
@@ -1732,6 +1733,11 @@ func (h *CopyTradeHandler) SaveConfig(c *gin.Context) {
 		config.CopyCatchupMaxAdverseBPS = *req.CopyCatchupMaxAdverseBPS
 	} else if existing != nil {
 		config.CopyCatchupMaxAdverseBPS = existing.CopyCatchupMaxAdverseBPS
+	}
+	if req.CopyFixedLeverage != nil {
+		config.CopyFixedLeverage = *req.CopyFixedLeverage
+	} else if existing != nil {
+		config.CopyFixedLeverage = existing.CopyFixedLeverage
 	}
 
 	// 风控字段透传（指针类型，未传则使用旧值或默认值）

@@ -3306,17 +3306,38 @@ func binanceCopyAnchorDetail(bp *BinanceProvider, leaderID string) (*BinanceCopy
 	return detail, nil
 }
 
-// getLeaderLeverage 获取领航员杠杆
-// 优先级：1.信号中的持仓杠杆 2.缓存的持仓 3.默认值(10x)
+// copyFixedLeverage is the configured leverage used when the leader's is not
+// synced or unknown.
+func copyFixedLeverage(config *CopyConfig) int {
+	if config == nil || config.CopyFixedLeverage <= 0 {
+		return store.DefaultCopyFixedLeverage
+	}
+	return config.CopyFixedLeverage
+}
+
+// copyOrderLeverage is the single leverage rule for every risk-increasing copy
+// order (open, add, catch-up, AI reentry): the leader's leverage when synced
+// and known, otherwise the configured fixed leverage. On cross margin one
+// order with a different leverage re-levers the whole venue position, so all
+// paths must agree.
+func copyOrderLeverage(config *CopyConfig, leader *Position) int {
+	if config != nil && config.SyncLeverage && leader != nil && leader.Leverage > 0 {
+		return leader.Leverage
+	}
+	return copyFixedLeverage(config)
+}
+
+// getLeaderLeverage 获取跟单下单杠杆
+// 优先级：1.不同步 → 固定杠杆 2.信号中的持仓杠杆 3.缓存的持仓 4.固定杠杆
 func (e *Engine) getLeaderLeverage(signal *TradeSignal) int {
-	// 1. 如果不同步杠杆，返回默认值
+	// 1. 如果不同步杠杆，使用固定杠杆
 	if !e.config.SyncLeverage {
-		return 10 // 默认 10x
+		return copyFixedLeverage(e.config)
 	}
 
 	// 2. 如果信号中有持仓信息，使用该杠杆
 	if signal.LeaderPosition != nil && signal.LeaderPosition.Leverage > 0 {
-		return signal.LeaderPosition.Leverage
+		return copyOrderLeverage(e.config, signal.LeaderPosition)
 	}
 
 	// 3. 从缓存的领航员状态获取
@@ -3326,15 +3347,16 @@ func (e *Engine) getLeaderLeverage(signal *TradeSignal) int {
 	if e.leaderState != nil && e.leaderState.Positions != nil {
 		for _, pos := range e.leaderState.Positions {
 			if pos.Symbol == signal.Fill.Symbol && pos.Side == signal.Fill.PositionSide && pos.Leverage > 0 {
-				return pos.Leverage
+				return copyOrderLeverage(e.config, pos)
 			}
 		}
 	}
 
-	// 4. 默认值
-	logger.Warnf("⚠️ [%s] 同步杠杆已开启，但未获取到领航员 %s %s 的有效杠杆，使用默认 10x",
-		e.traderID, signal.Fill.Symbol, signal.Fill.PositionSide)
-	return 10
+	// 4. 固定杠杆
+	fixed := copyFixedLeverage(e.config)
+	logger.Warnf("⚠️ [%s] 同步杠杆已开启，但未获取到领航员 %s %s 的有效杠杆，使用固定杠杆 %dx",
+		e.traderID, signal.Fill.Symbol, signal.Fill.PositionSide, fixed)
+	return fixed
 }
 
 // ============================================================================

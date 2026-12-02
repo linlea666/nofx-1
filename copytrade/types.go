@@ -245,6 +245,9 @@ type CopyConfig struct {
 	MaxTradeWarn             float64 `json:"max_trade_warn"` // 高于此金额记录预警 (0=不预警)
 	CopyCatchupWindowSeconds int     `json:"copy_catchup_window_seconds"`
 	CopyCatchupMaxAdverseBPS float64 `json:"copy_catchup_max_adverse_bps"`
+	// CopyFixedLeverage is the order leverage when SyncLeverage is off and the
+	// fallback when the leader's leverage is unknown (see copyOrderLeverage).
+	CopyFixedLeverage int `json:"copy_fixed_leverage"`
 
 	// Leader-relative execution (copy_pricing.go / copy_reduce.go). A nil
 	// tolerance uses the default (BTC/ETH 0.2%, others 0.5%); 0 accepts no
@@ -345,6 +348,9 @@ type CopyConfig struct {
 func (c *CopyConfig) FillRiskDefaults() {
 	if c.CopyCatchupWindowSeconds <= 0 {
 		c.CopyCatchupWindowSeconds = 60
+	}
+	if c.CopyFixedLeverage <= 0 {
+		c.CopyFixedLeverage = store.DefaultCopyFixedLeverage
 	}
 	if c.CopyCatchupMaxAdverseBPS <= 0 {
 		c.CopyCatchupMaxAdverseBPS = 20

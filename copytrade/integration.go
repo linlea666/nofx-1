@@ -596,6 +596,7 @@ func (ti *TraderIntegration) StartCopyTrading() error {
 		MaxTradeWarn:             copyConfig.MaxTradeWarn,
 		CopyCatchupWindowSeconds: copyConfig.CopyCatchupWindowSeconds,
 		CopyCatchupMaxAdverseBPS: copyConfig.CopyCatchupMaxAdverseBPS,
+		CopyFixedLeverage:        copyConfig.CopyFixedLeverage,
 		BinanceP20T:              copyConfig.BinanceP20T,
 		BinanceCSRFToken:         copyConfig.BinanceCSRFToken,
 		BinanceSourceMode:        BinanceSourceMode(copyConfig.BinanceSourceMode),
@@ -1328,10 +1329,9 @@ func (ti *TraderIntegration) executeOrdinaryCatchup(intent *store.CopyTradeExecu
 	if strings.EqualFold(intent.Side, "short") {
 		side, action = "short", "open_short"
 	}
-	leverage := 10
-	if leader.Leverage > 0 {
-		leverage = leader.Leverage
-	}
+	// Same rule as the opening order: a catch-up that ignored SyncLeverage
+	// re-levered the whole cross position to the leader's leverage.
+	leverage := copyOrderLeverage(ti.engine.config, leader)
 	dec := &decision.Decision{
 		Symbol: intent.Symbol, Action: action, IsCopyTrade: true, CopyTradeAction: "catchup",
 		LeaderPosID: intent.LeaderPosID, LeaderPosSize: intent.LeaderTargetSize,

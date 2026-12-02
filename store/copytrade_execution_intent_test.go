@@ -511,7 +511,7 @@ func TestLeaderExecutionPartialFillKeepsDurableGapAndAccumulatesCatchup(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if partial.Status != ExecutionIntentPartiallyFilled || partial.FilledQuantity != 6 {
+	if partial.Status != ExecutionIntentPartiallyFilled || partial.FilledQuantity != 6 || partial.ReasonCode != "CATCHUP_PENDING" {
 		t.Fatalf("partial gap was not persisted: %+v", partial)
 	}
 	if _, err = cs.PrepareExecutionOrderAttemptWithQuantities(intent.ID, "catchup", 4, 4); err != nil {
@@ -534,6 +534,10 @@ func TestLeaderExecutionPartialFillKeepsDurableGapAndAccumulatesCatchup(t *testi
 	}
 	if done.Status != ExecutionIntentFilled || done.FilledQuantity != 10 {
 		t.Fatalf("catch-up was not accumulated exactly once: %+v", done)
+	}
+	// A completed catch-up must not keep reporting the stale pending reason.
+	if done.ReasonCode != "CATCHUP_COMPLETE" {
+		t.Fatalf("filled catch-up reason=%q want CATCHUP_COMPLETE", done.ReasonCode)
 	}
 }
 

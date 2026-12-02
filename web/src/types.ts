@@ -335,6 +335,7 @@ export interface CopyConfigRequest {
   max_trade_warn?: number // 最大跟单金额预警阈值（USDT），0=不预警；未传保留存量值
   copy_catchup_window_seconds?: number
   copy_catchup_max_adverse_bps?: number
+  copy_fixed_leverage?: number // 不同步领航员杠杆时的下单杠杆（1-50），也是读不到领航员杠杆时的兜底
   copy_price_tolerance_major_pct?: number
   copy_price_tolerance_alt_pct?: number
   copy_take_profit_max_wait_seconds?: number
@@ -884,6 +885,7 @@ export interface CopyTradeConfig {
   max_trade_warn: number
   copy_catchup_window_seconds?: number
   copy_catchup_max_adverse_bps?: number
+  copy_fixed_leverage?: number // 不同步领航员杠杆时的下单杠杆（1-50），也是读不到领航员杠杆时的兜底
   copy_price_tolerance_major_pct?: number
   copy_price_tolerance_alt_pct?: number
   copy_take_profit_max_wait_seconds?: number

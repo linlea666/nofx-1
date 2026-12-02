@@ -1144,6 +1144,9 @@ func ValidateStoredRiskPolicy(c *store.CopyTradeConfig) error {
 	if invalidRange(c.CopyCatchupMaxAdverseBPS, 0.1, 500) {
 		return fmt.Errorf("copy_catchup_max_adverse_bps must be 0.1..500")
 	}
+	if c.CopyFixedLeverage < store.MinCopyFixedLeverage || c.CopyFixedLeverage > store.MaxCopyFixedLeverage {
+		return fmt.Errorf("copy_fixed_leverage must be %d..%d", store.MinCopyFixedLeverage, store.MaxCopyFixedLeverage)
+	}
 	if c.RiskPolicyVersion < 4 {
 		return nil
 	}

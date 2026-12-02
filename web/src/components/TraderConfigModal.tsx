@@ -286,6 +286,7 @@ interface FormState {
   copy_max_trade_warn: number // 最大跟单金额预警（USDT），0=不预警
   copy_catchup_window_seconds: number
   copy_catchup_max_adverse_bps: number
+  copy_fixed_leverage: number
   copy_price_tolerance_major_pct: number
   copy_price_tolerance_alt_pct: number
   copy_take_profit_max_wait_seconds: number
@@ -402,6 +403,7 @@ export function TraderConfigModal({
     copy_max_trade_warn: 0,
     copy_catchup_window_seconds: 60,
     copy_catchup_max_adverse_bps: 20,
+    copy_fixed_leverage: 10,
     copy_price_tolerance_major_pct: 0.2,
     copy_price_tolerance_alt_pct: 0.5,
     copy_take_profit_max_wait_seconds: 300,
@@ -658,6 +660,7 @@ export function TraderConfigModal({
             copy_catchup_window_seconds: cfg.copy_catchup_window_seconds ?? 60,
             copy_catchup_max_adverse_bps:
               cfg.copy_catchup_max_adverse_bps ?? 20,
+            copy_fixed_leverage: cfg.copy_fixed_leverage ?? 10,
             copy_price_tolerance_major_pct:
               cfg.copy_price_tolerance_major_pct ?? 0.2,
             copy_price_tolerance_alt_pct:
@@ -795,6 +798,7 @@ export function TraderConfigModal({
             (cfg.risk_stop_max_account_loss_pct ?? 0) * 100,
           copy_catchup_window_seconds: cfg.copy_catchup_window_seconds ?? 60,
           copy_catchup_max_adverse_bps: cfg.copy_catchup_max_adverse_bps ?? 20,
+          copy_fixed_leverage: cfg.copy_fixed_leverage ?? 10,
           copy_price_tolerance_major_pct:
             cfg.copy_price_tolerance_major_pct ?? 0.2,
           copy_price_tolerance_alt_pct: cfg.copy_price_tolerance_alt_pct ?? 0.5,
@@ -886,6 +890,7 @@ export function TraderConfigModal({
         copy_max_trade_warn: 0,
         copy_catchup_window_seconds: 60,
         copy_catchup_max_adverse_bps: 20,
+        copy_fixed_leverage: 10,
         copy_price_tolerance_major_pct: 0.2,
         copy_price_tolerance_alt_pct: 0.5,
         copy_take_profit_max_wait_seconds: 300,
@@ -1193,6 +1198,14 @@ export function TraderConfigModal({
         )
         return
       }
+      if (
+        !Number.isInteger(formData.copy_fixed_leverage) ||
+        formData.copy_fixed_leverage < 1 ||
+        formData.copy_fixed_leverage > 50
+      ) {
+        window.alert('固定跟单杠杆须为 1 到 50 之间的整数')
+        return
+      }
     }
 
     setIsSaving(true)
@@ -1256,6 +1269,7 @@ export function TraderConfigModal({
           max_trade_warn: formData.copy_max_trade_warn,
           copy_catchup_window_seconds: formData.copy_catchup_window_seconds,
           copy_catchup_max_adverse_bps: formData.copy_catchup_max_adverse_bps,
+          copy_fixed_leverage: formData.copy_fixed_leverage,
           copy_price_tolerance_major_pct:
             formData.copy_price_tolerance_major_pct,
           copy_price_tolerance_alt_pct: formData.copy_price_tolerance_alt_pct,
@@ -2306,7 +2320,7 @@ export function TraderConfigModal({
                     <div>
                       <label className="text-sm text-[#EAECEF]">同步杠杆</label>
                       <p className="text-xs text-[#848E9C]">
-                        使用与领航员相同的杠杆倍数；关闭后固定使用 10 倍杠杆
+                        使用与领航员相同的杠杆倍数；关闭后使用下方的固定跟单杠杆
                       </p>
                     </div>
                     <button
@@ -2331,6 +2345,35 @@ export function TraderConfigModal({
                         }`}
                       />
                     </button>
+                  </div>
+
+                  {/* Fixed copy leverage：不同步时的下单杠杆，同步但读不到领航员杠杆时兜底 */}
+                  <div>
+                    <label className="text-sm text-[#EAECEF] block mb-2">
+                      固定跟单杠杆（倍）
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="50"
+                      step="1"
+                      aria-label="固定跟单杠杆（倍）"
+                      value={formData.copy_fixed_leverage}
+                      onChange={(e) =>
+                        handleInputChange(
+                          'copy_fixed_leverage',
+                          Math.round(Number(e.target.value))
+                        )
+                      }
+                      className="w-full px-3 py-2 bg-[#0B0E11] border border-[#2B3139] rounded text-[#EAECEF] focus:border-[#F0B90B] focus:outline-none"
+                    />
+                    <p className="text-xs text-[#848E9C] mt-1">
+                      {formData.copy_sync_leverage
+                        ? '已开启同步杠杆：仅在读不到领航员杠杆时使用。'
+                        : '关闭同步杠杆时，开仓、加仓、补齐都用这个杠杆。'}
+                      仓位大小按领航员资金比例计算，杠杆只影响占用保证金：领航员总仓位较重时请调高，否则保证金不足会跟不满；超过交易所该币种上限时自动降到上限（OKX）。范围
+                      1–50。
+                    </p>
                   </div>
 
                   {/* Sync Margin Mode（仅 OKX：HL/Binance 数据源无仓位级全仓/逐仓语义） */}

@@ -550,6 +550,7 @@ type CopyConfigReq struct {
 	MaxTradeWarn             *float64 `json:"max_trade_warn,omitempty"`
 	CopyCatchupWindowSeconds *int     `json:"copy_catchup_window_seconds,omitempty"`
 	CopyCatchupMaxAdverseBPS *float64 `json:"copy_catchup_max_adverse_bps,omitempty"`
+	CopyFixedLeverage        *int     `json:"copy_fixed_leverage,omitempty"`
 	// 复制当前仓位：手选仓位可接受的最大价格劣势（%）
 	CopyCurrentManualMaxDisadvantagePct *float64 `json:"copy_current_manual_max_disadvantage_pct,omitempty"`
 	// 按领航员价格择价执行与超额纠偏（未传则保留原值）
@@ -1166,6 +1167,9 @@ func (s *Server) handleCreateTrader(c *gin.Context) {
 		if req.CopyConfig.CopyCatchupMaxAdverseBPS != nil {
 			copyConfig.CopyCatchupMaxAdverseBPS = *req.CopyConfig.CopyCatchupMaxAdverseBPS
 		}
+		if req.CopyConfig.CopyFixedLeverage != nil {
+			copyConfig.CopyFixedLeverage = *req.CopyConfig.CopyFixedLeverage
+		}
 		copyConfig.Enabled = false
 		copyConfig.BinanceP20T = req.CopyConfig.BinanceP20T
 		copyConfig.BinanceCSRFToken = req.CopyConfig.BinanceCSRFToken
@@ -1519,6 +1523,9 @@ func (s *Server) handleUpdateTrader(c *gin.Context) {
 		}
 		if req.CopyConfig.CopyCatchupMaxAdverseBPS != nil {
 			copyConfig.CopyCatchupMaxAdverseBPS = *req.CopyConfig.CopyCatchupMaxAdverseBPS
+		}
+		if req.CopyConfig.CopyFixedLeverage != nil {
+			copyConfig.CopyFixedLeverage = *req.CopyConfig.CopyFixedLeverage
 		}
 		copyConfig.BinanceP20T = resolveCredentialUpdate(req.CopyConfig.BinanceP20T, existingP20T)
 		copyConfig.BinanceCSRFToken = resolveCredentialUpdate(req.CopyConfig.BinanceCSRFToken, existingCSRF)

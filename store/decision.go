@@ -404,6 +404,7 @@ func (s *DecisionStore) fillRecordDetails(record *DecisionRecord) {
 		return
 	}
 	overall := true
+	overlaid, allIntentsSucceeded := false, true
 	errors := make([]string, 0)
 	for i := range record.Decisions {
 		action := &record.Decisions[i]
@@ -432,8 +433,16 @@ func (s *DecisionStore) fillRecordDetails(record *DecisionRecord) {
 		action.ExchangeMinQuantity = exchangeMinQuantity
 		action.ExchangeMinNotional = exchangeMinNotional
 		action.MinimumExecutableQuantity = minimumExecutableQuantity
+		overlaid = true
 		action.Success = status == ExecutionIntentCompletedPartial ||
 			status == ExecutionIntentFilled || status == ExecutionIntentProtected
+		if action.Success {
+			// The payload may have been saved mid-execution (e.g. a partial fill
+			// awaiting catch-up); its error no longer describes the outcome.
+			action.Error = ""
+		} else {
+			allIntentsSucceeded = false
+		}
 		terminalWithoutExecution := status == ExecutionIntentSkipped
 		if !action.Success && !terminalWithoutExecution {
 			overall = false
@@ -452,5 +461,7 @@ func (s *DecisionStore) fillRecordDetails(record *DecisionRecord) {
 	record.Success = overall
 	if len(errors) > 0 {
 		record.ErrorMessage = strings.Join(errors, "; ")
+	} else if overall && overlaid && allIntentsSucceeded {
+		record.ErrorMessage = ""
 	}
 }

@@ -639,6 +639,7 @@ type OKXInstrument struct {
 	CtValCcy   string
 	Uly        string
 	InstFamily string
+	MaxLever   int // Maximum leverage the venue allows for this instrument
 }
 
 // OKXResponse OKX API response
@@ -1228,6 +1229,7 @@ func (t *OKXTrader) getInstrument(symbol string) (*OKXInstrument, error) {
 		CtValCcy   string `json:"ctValCcy"`
 		Uly        string `json:"uly"`
 		InstFamily string `json:"instFamily"`
+		Lever      string `json:"lever"` // Maximum leverage
 	}
 
 	if err := json.Unmarshal(data, &instruments); err != nil {
@@ -1246,7 +1248,8 @@ func (t *OKXTrader) getInstrument(symbol string) (*OKXInstrument, error) {
 		minSz, _ := strconv.ParseFloat(inst.MinSz, 64)
 		maxMktSz, _ := strconv.ParseFloat(inst.MaxMktSz, 64)
 		tickSz, _ := strconv.ParseFloat(inst.TickSz, 64)
-		loaded[inst.InstId] = &OKXInstrument{InstID: inst.InstId, InstType: inst.InstType, CtVal: ctVal, CtMult: ctMult, LotSz: lotSz, MinSz: minSz, MaxMktSz: maxMktSz, TickSz: tickSz, CtType: inst.CtType, State: inst.State, BaseCcy: inst.BaseCcy, QuoteCcy: inst.QuoteCcy, SettleCcy: inst.SettleCcy, CtValCcy: inst.CtValCcy, Uly: inst.Uly, InstFamily: inst.InstFamily}
+		maxLever, _ := strconv.ParseFloat(inst.Lever, 64)
+		loaded[inst.InstId] = &OKXInstrument{InstID: inst.InstId, InstType: inst.InstType, CtVal: ctVal, CtMult: ctMult, LotSz: lotSz, MinSz: minSz, MaxMktSz: maxMktSz, TickSz: tickSz, CtType: inst.CtType, State: inst.State, BaseCcy: inst.BaseCcy, QuoteCcy: inst.QuoteCcy, SettleCcy: inst.SettleCcy, CtValCcy: inst.CtValCcy, Uly: inst.Uly, InstFamily: inst.InstFamily, MaxLever: int(maxLever)}
 	}
 	t.instrumentsCacheMutex.Lock()
 	for key, inst := range loaded {
@@ -1336,6 +1339,19 @@ func (t *OKXTrader) SetLeverage(symbol string, leverage int) error {
 	return nil
 }
 
+// capLeverageToInstrument lowers a requested leverage to the instrument's
+// maximum, so a synced leader leverage or a configured fixed leverage above
+// the venue limit still opens instead of being rejected. Unknown limits keep
+// the request unchanged.
+func (t *OKXTrader) capLeverageToInstrument(symbol string, leverage int) int {
+	inst, err := t.getInstrument(symbol)
+	if err != nil || inst == nil || inst.MaxLever <= 0 || leverage <= inst.MaxLever {
+		return leverage
+	}
+	logger.Infof("  📊 %s leverage %dx exceeds OKX maximum %dx, using %dx", symbol, leverage, inst.MaxLever, inst.MaxLever)
+	return inst.MaxLever
+}
+
 // setLeverageForSide sets leverage for a specific direction only
 // This prevents overwriting leverage of existing positions in the opposite direction
 func (t *OKXTrader) setLeverageForSide(symbol string, leverage int, posSide string) error {
@@ -1415,6 +1431,7 @@ func (t *OKXTrader) openLong(symbol string, quantity float64, leverage int, canc
 	// M12：跟单路径（idempotent，带 clOrdId）fail-closed，对齐 Binance copy
 	// 路径——杠杆未同步就下单会让风险敞口偏离领航员、保证金计算失真；
 	// AI 路径保持 WARN 不阻断（杠杆偏差由决策层自行兜底）。
+	leverage = t.capLeverageToInstrument(symbol, leverage)
 	if err := t.setLeverageForSide(symbol, leverage, "long"); err != nil {
 		if idempotent {
 			return nil, fmt.Errorf("refusing to open copy-trade long with unsynced leverage: %w", err)
@@ -1559,6 +1576,7 @@ func (t *OKXTrader) openShort(symbol string, quantity float64, leverage int, can
 
 	// Set leverage for short direction only (don't affect existing long positions)
 	// 同 openLong（M12）：跟单路径 fail-closed，AI 路径 WARN 不阻断
+	leverage = t.capLeverageToInstrument(symbol, leverage)
 	if err := t.setLeverageForSide(symbol, leverage, "short"); err != nil {
 		if idempotent {
 			return nil, fmt.Errorf("refusing to open copy-trade short with unsynced leverage: %w", err)

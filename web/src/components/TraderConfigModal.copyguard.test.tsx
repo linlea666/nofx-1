@@ -98,6 +98,22 @@ afterEach(() => {
 })
 
 describe('Copy Guard trader configuration', () => {
+  it('saves the fixed copy leverage and rejects values above 50', async () => {
+    const onSave = mount()
+    const leverage = await screen.findByLabelText('固定跟单杠杆（倍）')
+    expect(leverage).toHaveValue(10)
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    fireEvent.change(leverage, { target: { value: '60' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    expect(alert).toHaveBeenCalledWith('固定跟单杠杆须为 1 到 50 之间的整数')
+    expect(onSave).not.toHaveBeenCalled()
+    fireEvent.change(leverage, { target: { value: '25' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    expect(onSave.mock.calls[0][0].copy_config).toMatchObject({
+      copy_fixed_leverage: 25,
+    })
+  })
   it.each([true, false])(
     'saves independent liquidation protection as %s when strategy stops are off',
     async (enabled) => {

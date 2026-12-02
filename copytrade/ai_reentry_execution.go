@@ -45,13 +45,7 @@ func ValidateAIStopAgainstEntryZone(side SideType, stopPrice, entryLow, entryHig
 }
 
 func plannedAIReentryLeverage(config *CopyConfig, leader *Position) int {
-	if config == nil || !config.SyncLeverage {
-		return 10
-	}
-	if leader != nil && leader.Leverage > 0 {
-		return leader.Leverage
-	}
-	return 10
+	return copyOrderLeverage(config, leader)
 }
 
 // PlanAIReentryNotional applies the single shared minimum contract. The venue

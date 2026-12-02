@@ -415,13 +415,13 @@ func (s *CopyTradeStore) CommitLeaderExecutionFill(c LeaderExecutionCommit) erro
 			return fmt.Errorf("mapping revision %d has incompatible state %s/%s for %s", currentRevision, mappingStatus, mappingSide, c.Action)
 		}
 		_, err = tx.Exec(`UPDATE copy_trade_execution_intents SET status=?,filled_quantity=?,filled_notional=?,
-			reason_code=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' ELSE reason_code END,
+			reason_code=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' WHEN ?='FILLED' AND reason_code IN ('CATCHUP_PENDING','CATCHUP_WAITING_MARGIN') THEN 'CATCHUP_COMPLETE' ELSE reason_code END,
 			last_catchup_reason=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' ELSE last_catchup_reason END,
 			exchange_order_id=CASE WHEN ?<>'' THEN ? ELSE exchange_order_id END,exchange_state=?,
 			filled_at=COALESCE(filled_at,CURRENT_TIMESTAMP),
 			terminal_at=CASE WHEN ?='FILLED' THEN COALESCE(terminal_at,CURRENT_TIMESTAMP) ELSE NULL END,
 			updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-			nextStatus, cumulativeFilled, cumulativeFilledNotional, nextStatus, nextStatus,
+			nextStatus, cumulativeFilled, cumulativeFilledNotional, nextStatus, nextStatus, nextStatus,
 			c.ExchangeOrderID, c.ExchangeOrderID, c.ExchangeState, nextStatus, c.IntentID)
 		if err != nil {
 			return err
@@ -535,14 +535,14 @@ func (s *CopyTradeStore) CommitLeaderExecutionFill(c LeaderExecutionCommit) erro
 	}
 	res, err := tx.Exec(`UPDATE copy_trade_execution_intents SET status=?,filled_quantity=?,filled_notional=?,
 		cycle_id=CASE WHEN ?>0 THEN ? ELSE cycle_id END,
-		reason_code=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' ELSE reason_code END,
+		reason_code=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' WHEN ?='FILLED' AND reason_code IN ('CATCHUP_PENDING','CATCHUP_WAITING_MARGIN') THEN 'CATCHUP_COMPLETE' ELSE reason_code END,
 		last_catchup_reason=CASE WHEN ?='PARTIALLY_FILLED' THEN 'CATCHUP_PENDING' ELSE last_catchup_reason END,
 		exchange_order_id=CASE WHEN ?<>'' THEN ? ELSE exchange_order_id END,exchange_state=?,
 		filled_at=COALESCE(filled_at,CURRENT_TIMESTAMP),
 		terminal_at=CASE WHEN ?='FILLED' THEN COALESCE(terminal_at,CURRENT_TIMESTAMP) ELSE NULL END,
 		updated_at=CURRENT_TIMESTAMP
 		WHERE id=? AND status IN ('RESERVED','SUBMITTED','RECONCILING','PARTIALLY_FILLED')`,
-		nextStatus, cumulativeFilled, cumulativeFilledNotional, boundCycleID, boundCycleID, nextStatus, nextStatus,
+		nextStatus, cumulativeFilled, cumulativeFilledNotional, boundCycleID, boundCycleID, nextStatus, nextStatus, nextStatus,
 		c.ExchangeOrderID, c.ExchangeOrderID, c.ExchangeState, nextStatus, c.IntentID)
 	if err != nil {
 		return err
