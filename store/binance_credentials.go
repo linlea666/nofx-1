@@ -43,11 +43,12 @@ var ErrBinanceCredsNotConfigured = errors.New("binance global credentials not co
 
 // BinanceCredentials 全局币安凭证
 type BinanceCredentials struct {
+	Revision        string    `json:"-"`
 	Label           string    `json:"label"`             // 凭证标签（默认 "default"）
 	P20T            string    `json:"-"`                 // 登录 cookie，输出时脱敏
 	CSRFToken       string    `json:"-"`                 // CSRF header，输出时脱敏
 	BinanceUserID   string    `json:"binance_user_id"`   // 从 get-user-base-info 拿到，便于识别绑定账号
-	LastValidatedAt time.Time `json:"last_validated_at"` // 最后一次成功校验时间
+	LastValidatedAt time.Time `json:"last_validated_at"` // 最近一次校验或鉴权观测时间
 	LastStatus      string    `json:"last_status"`       // valid / expired / unknown / error
 	LastError       string    `json:"last_error"`        // 最近一次校验错误信息（脱敏后）
 	CreatedAt       time.Time `json:"created_at"`
@@ -111,7 +112,39 @@ func (s *BinanceCredentialsStore) initTables() error {
 			updated_at INTEGER NOT NULL
 		)
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	if err := ensureSQLiteColumn(s.db, "binance_credentials", "revision", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureSQLiteColumn(s.db, "binance_credentials", "observed_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureSQLiteColumn(s.db, "binance_credentials", "upgrade_probe", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE binance_credentials SET revision=lower(hex(randomblob(16))) WHERE revision=''"); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE binance_credentials SET upgrade_probe=1 WHERE label='default' AND EXISTS
+		(SELECT 1 FROM copy_trade_source_incidents WHERE scope_key=? AND status IN ('OPEN','RECOVERING'))`, legacyBinanceCredentialScope); err != nil {
+		return err
+	}
+	// Preserve an active 429 cooldown across the namespace split. Old mixed
+	// AUTH_FAILED incidents remain inert until the account probe retires them.
+	_, err = tx.Exec(`UPDATE copy_trade_source_incidents SET scope_key=?
+		WHERE scope_key=? AND cause='HTTP_429' AND status IN ('OPEN','RECOVERING')
+		AND NOT EXISTS(SELECT 1 FROM copy_trade_source_incidents WHERE scope_key=? AND status IN ('OPEN','RECOVERING'))`, BinanceRateLimitScope, legacyBinanceCredentialScope, BinanceRateLimitScope)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Get 获取指定 label 的凭证（优先内存缓存）
@@ -133,6 +166,13 @@ func (s *BinanceCredentialsStore) Get(label string) (*BinanceCredentials, error)
 	}
 	s.mu.RUnlock()
 
+	// Serialize cache fills with invalidation so an old read cannot repopulate
+	// the cache after a credential rotation has completed.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.cache[label]; c != nil {
+		return c, nil
+	}
 	// 2) DB 加载
 	creds, err := s.loadFromDB(label)
 	if err != nil {
@@ -141,12 +181,10 @@ func (s *BinanceCredentialsStore) Get(label string) (*BinanceCredentials, error)
 
 	// 3) 写缓存（即使 nil 也不缓存，避免之后 Set 后还命中 nil）
 	if creds != nil {
-		s.mu.Lock()
 		if s.cache == nil {
 			s.cache = make(map[string]*BinanceCredentials)
 		}
 		s.cache[label] = creds
-		s.mu.Unlock()
 	}
 
 	return creds, nil
@@ -157,12 +195,12 @@ func (s *BinanceCredentialsStore) loadFromDB(label string) (*BinanceCredentials,
 	var lastValidatedAt, createdAt, updatedAt int64
 
 	err := s.db.QueryRow(`
-		SELECT label, p20t, csrf_token, binance_user_id,
+		SELECT revision, label, p20t, csrf_token, binance_user_id,
 		       last_validated_at, last_status, last_error,
 		       created_at, updated_at
 		FROM binance_credentials WHERE label = ?
 	`, label).Scan(
-		&c.Label, &c.P20T, &c.CSRFToken, &c.BinanceUserID,
+		&c.Revision, &c.Label, &c.P20T, &c.CSRFToken, &c.BinanceUserID,
 		&lastValidatedAt, &c.LastStatus, &c.LastError,
 		&createdAt, &updatedAt,
 	)
@@ -186,28 +224,38 @@ func (s *BinanceCredentialsStore) loadFromDB(label string) (*BinanceCredentials,
 // 写后立即清缓存，确保下次 Get 拿到新值（热加载关键）。
 // last_status 重置为 unknown，由后续 ValidateCredentials 探活更新。
 func (s *BinanceCredentialsStore) Set(label, p20t, csrfToken string) error {
+	_, err := s.Save(label, p20t, csrfToken)
+	return err
+}
+
+// Save returns the exact revision written so a concurrent HTTP save cannot
+// validate a different operator's credentials or report them as its own.
+func (s *BinanceCredentialsStore) Save(label, p20t, csrfToken string) (*BinanceCredentials, error) {
 	if label == "" {
 		label = BinanceCredsLabelDefault
 	}
 	p20t = strings.TrimSpace(p20t)
 	csrfToken = strings.TrimSpace(csrfToken)
 	if p20t == "" || csrfToken == "" {
-		return fmt.Errorf("p20t and csrfToken are required (label=%s)", label)
+		return nil, fmt.Errorf("p20t and csrfToken are required (label=%s)", label)
 	}
 
 	now := time.Now().UnixMilli()
-	_, err := s.db.Exec(`
-		INSERT INTO binance_credentials (label, p20t, csrf_token, last_status, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, 'unknown', '', ?, ?)
+	var revision string
+	err := s.db.QueryRow(`
+		INSERT INTO binance_credentials (revision, label, p20t, csrf_token, last_status, last_error, created_at, updated_at)
+		VALUES (lower(hex(randomblob(16))), ?, ?, ?, 'unknown', '', ?, ?)
 		ON CONFLICT(label) DO UPDATE SET
+			revision = excluded.revision, observed_ns = 0, last_validated_at = 0, binance_user_id = '',
 			p20t = excluded.p20t,
 			csrf_token = excluded.csrf_token,
 			last_status = 'unknown',
 			last_error = '',
 			updated_at = excluded.updated_at
-	`, label, p20t, csrfToken, now, now)
+		RETURNING revision
+	`, label, p20t, csrfToken, now, now).Scan(&revision)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// 失效缓存 → 下次 Get 强制重新从 DB 读
@@ -215,9 +263,8 @@ func (s *BinanceCredentialsStore) Set(label, p20t, csrfToken string) error {
 	delete(s.cache, label)
 	s.mu.Unlock()
 
-	logger.Infof("🔑 Binance global credentials saved | label=%s p20t=%s csrf=%s",
-		label, maskSecret(p20t), maskSecret(csrfToken))
-	return nil
+	logger.Infof("🔑 Binance global credentials saved | label=%s", label)
+	return &BinanceCredentials{Label: label, Revision: revision, P20T: p20t, CSRFToken: csrfToken}, nil
 }
 
 // UpdateStatus 更新校验状态（探活后调用）
@@ -252,7 +299,7 @@ func (s *BinanceCredentialsStore) UpdateStatus(label, status, errMsg, userID str
 // List 列出所有 label 的凭证（用于 API 列表展示，输出时调用方需脱敏）
 func (s *BinanceCredentialsStore) List() ([]*BinanceCredentials, error) {
 	rows, err := s.db.Query(`
-		SELECT label, p20t, csrf_token, binance_user_id,
+		SELECT revision, label, p20t, csrf_token, binance_user_id,
 		       last_validated_at, last_status, last_error,
 		       created_at, updated_at
 		FROM binance_credentials ORDER BY label
@@ -267,7 +314,7 @@ func (s *BinanceCredentialsStore) List() ([]*BinanceCredentials, error) {
 		var c BinanceCredentials
 		var lastValidatedAt, createdAt, updatedAt int64
 		if err := rows.Scan(
-			&c.Label, &c.P20T, &c.CSRFToken, &c.BinanceUserID,
+			&c.Revision, &c.Label, &c.P20T, &c.CSRFToken, &c.BinanceUserID,
 			&lastValidatedAt, &c.LastStatus, &c.LastError,
 			&createdAt, &updatedAt,
 		); err != nil {
@@ -288,7 +335,18 @@ func (s *BinanceCredentialsStore) Delete(label string) error {
 	if label == "" {
 		label = BinanceCredsLabelDefault
 	}
-	if _, err := s.db.Exec(`DELETE FROM binance_credentials WHERE label = ?`, label); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("DELETE FROM binance_credentials WHERE label=?", label); err != nil {
+		return err
+	}
+	if err = retireBinanceLoginIncidents(tx, label, true); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 
@@ -308,14 +366,16 @@ func (s *BinanceCredentialsStore) Delete(label string) error {
 // BinanceProvider 通过这个接口在每次 HTTP 调用前现读最新凭证，
 // 实现"前端更新凭证后无需重启即生效"。
 func (s *BinanceCredentialsStore) LoadBinanceCredentials(label string) (string, string, error) {
-	creds, err := s.Get(label)
-	if err != nil {
-		return "", "", err
+	_, p20t, csrf, err := s.LoadVersionedBinanceCredentials(label)
+	return p20t, csrf, err
+}
+
+func (s *BinanceCredentialsStore) LoadVersionedBinanceCredentials(label string) (string, string, string, error) {
+	c, err := s.Get(label)
+	if err != nil || c == nil {
+		return "", "", "", err
 	}
-	if creds == nil {
-		return "", "", nil
-	}
-	return creds.P20T, creds.CSRFToken, nil
+	return c.Revision, c.P20T, c.CSRFToken, nil
 }
 
 // ============================================================================

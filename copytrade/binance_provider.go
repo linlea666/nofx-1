@@ -134,10 +134,11 @@ type BinanceProvider struct {
 	client *http.Client
 
 	// 凭证来源（优先 credLoader，无则回退到 p20t/csrfToken）
-	credLoader BinanceCredentialsLoader // 全局凭证加载器（可为 nil）
-	credLabel  string                   // 凭证 label（默认 "default"）
-	p20t       string                   // 旧版本本地凭证（向后兼容路径）
-	csrfToken  string                   // 旧版本本地凭证（向后兼容路径）
+	credLoader    BinanceCredentialsLoader // 全局凭证加载器（可为 nil）
+	onAuthFailure func(sharedBinanceAuthFailure)
+	credLabel     string // 凭证 label（默认 "default"）
+	p20t          string // 旧版本本地凭证（向后兼容路径）
+	csrfToken     string // 旧版本本地凭证（向后兼容路径）
 
 	// 内部状态（线程安全）
 	mu           sync.Mutex
@@ -222,29 +223,44 @@ func NewBinanceProviderWithLoader(
 // 错误处理：
 //   - credLoader 返回 error 时直接透传（DB 异常应让上层感知）
 func (p *BinanceProvider) credentials() (string, string, error) {
-	if p.credLoader != nil {
-		label := p.credLabel
-		if label == "" {
-			label = DefaultBinanceCredentialsLabel
-		}
-		gp20t, gcsrf, err := p.credLoader.LoadBinanceCredentials(label)
-		if err != nil {
-			return "", "", err
-		}
-		gp20t = strings.TrimSpace(gp20t)
-		gcsrf = strings.TrimSpace(gcsrf)
-		if gp20t != "" && gcsrf != "" {
-			return gp20t, gcsrf, nil
-		}
-		// 全局未配置 → 落到本地降级路径
-	}
+	session, err := p.webSession()
+	return session.p20t, session.csrf, err
+}
 
-	p20t := strings.TrimSpace(p.p20t)
-	csrf := strings.TrimSpace(p.csrfToken)
-	if p20t == "" || csrf == "" {
-		return "", "", ErrBinanceCredentialsExpired
+type binanceWebSession struct {
+	label, revision, p20t, csrf string
+	onAuthFailure               func(sharedBinanceAuthFailure)
+}
+
+type versionedBinanceLoader interface {
+	LoadVersionedBinanceCredentials(label string) (revision, p20t, csrf string, err error)
+}
+
+func (p *BinanceProvider) webSession() (binanceWebSession, error) {
+	label := p.credLabel
+	if label == "" {
+		label = DefaultBinanceCredentialsLabel
 	}
-	return p20t, csrf, nil
+	session := binanceWebSession{label: label, onAuthFailure: p.onAuthFailure}
+	var err error
+	if loader, ok := p.credLoader.(versionedBinanceLoader); ok {
+		session.revision, session.p20t, session.csrf, err = loader.LoadVersionedBinanceCredentials(label)
+	} else if p.credLoader != nil {
+		session.p20t, session.csrf, err = p.credLoader.LoadBinanceCredentials(label)
+	}
+	if err != nil {
+		return binanceWebSession{}, err
+	}
+	session.p20t = strings.TrimSpace(session.p20t)
+	session.csrf = strings.TrimSpace(session.csrf)
+	if session.p20t != "" && session.csrf != "" {
+		return session, nil
+	}
+	session = binanceWebSession{p20t: strings.TrimSpace(p.p20t), csrf: strings.TrimSpace(p.csrfToken)}
+	if session.p20t == "" || session.csrf == "" {
+		return session, ErrBinanceCredentialsExpired
+	}
+	return session, nil
 }
 
 // Type 返回提供者类型
@@ -653,16 +669,16 @@ func (p *BinanceProvider) getAccountBaseInfo() ([]byte, int, error) {
 // is never used by the follower exchange executor, stop manager or accounting
 // clients, so a Binance web 429 cannot take a trading lock away from them.
 func (p *BinanceProvider) sourceWebRequest(method, endpoint string, body interface{}) ([]byte, int, error) {
-	p20t, csrf, err := p.credentials()
+	session, err := p.webSession()
 	if err != nil {
 		return nil, 0, err
 	}
-	gate := smartMoneyGateForCredential(p20t)
+	gate := smartMoneyGateForCredential(session.p20t)
 	p.mu.Lock()
 	p.credentialGate = gate
 	p.mu.Unlock()
 	return gate.do(func() ([]byte, int, error) {
-		return binanceWebRequest(p.client, p20t, csrf, method, endpoint, body)
+		return binanceWebRequest(p.client, session, method, endpoint, body)
 	})
 }
 

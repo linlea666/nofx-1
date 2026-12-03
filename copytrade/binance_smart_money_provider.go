@@ -126,16 +126,16 @@ func (p *BinanceSmartMoneyProvider) SuggestedSourcePollDelay(activeLeaderPositio
 }
 
 func (p *BinanceSmartMoneyProvider) smartMoneyRequest(method, endpoint string, body interface{}) ([]byte, int, error) {
-	p20t, csrf, err := p.auth.credentials()
+	session, err := p.auth.webSession()
 	if err != nil {
 		return nil, 0, err
 	}
-	gate := smartMoneyGateForCredential(p20t)
+	gate := smartMoneyGateForCredential(session.p20t)
 	p.mu.Lock()
 	p.credentialGate = gate
 	p.mu.Unlock()
 	return gate.do(func() ([]byte, int, error) {
-		return binanceWebRequest(p.client, p20t, csrf, method, endpoint, body)
+		return binanceWebRequest(p.client, session, method, endpoint, body)
 	})
 }
 

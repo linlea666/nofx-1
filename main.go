@@ -117,6 +117,8 @@ func main() {
 		logger.Warnf("⚠️ Email notifier init failed: %v (system continues)", err)
 	}
 	defer notifier.Shutdown()
+	stopBinanceLoginMonitor := copytrade.StartBinanceLoginMonitor(st)
+	defer stopBinanceLoginMonitor()
 
 	// Start WebSocket market monitor FIRST (before loading traders that may need market data)
 	// This ensures WSMonitorCli is initialized before any trader tries to access it

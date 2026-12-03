@@ -2645,19 +2645,11 @@ func (h *CopyTradeHandler) SetBinanceCredentials(c *gin.Context) {
 		label = store.BinanceCredsLabelDefault
 	}
 
-	if err := h.store.BinanceCreds().Set(label, p20t, csrf); err != nil {
-		logger.Errorf("Failed to save binance credentials: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save credentials"})
+	creds, err := copytrade.SaveBinanceLogin(h.store, label, p20t, csrf)
+	if err != nil {
+		writeBinanceCheckError(c, err)
 		return
 	}
-
-	// 保存后立即探活并写状态（同步执行，给前端即时反馈）
-	status, errMsg, userID := h.validateBinanceCredsByLabel(label)
-	if err := h.store.BinanceCreds().UpdateStatus(label, status, errMsg, userID); err != nil {
-		logger.Warnf("Failed to update credentials status: %v", err)
-	}
-
-	creds, _ := h.store.BinanceCreds().Get(label)
 	c.JSON(http.StatusOK, gin.H{
 		"message":     "credentials saved",
 		"credentials": toBinanceCredentialsView(creds),
@@ -2672,17 +2664,21 @@ func (h *CopyTradeHandler) TestBinanceCredentials(c *gin.Context) {
 		label = store.BinanceCredsLabelDefault
 	}
 
-	status, errMsg, userID := h.validateBinanceCredsByLabel(label)
-	if err := h.store.BinanceCreds().UpdateStatus(label, status, errMsg, userID); err != nil {
-		logger.Warnf("Failed to update credentials status: %v", err)
+	result, err := copytrade.CheckBinanceLogin(h.store, label)
+	if err != nil {
+		writeBinanceCheckError(c, err)
+		return
 	}
+	c.JSON(http.StatusOK, gin.H{"label": label, "status": result.Status, "binance_user_id": result.UserID, "error": result.Message})
+}
 
-	c.JSON(http.StatusOK, gin.H{
-		"label":           label,
-		"status":          status,
-		"binance_user_id": userID,
-		"error":           errMsg,
-	})
+func writeBinanceCheckError(c *gin.Context, err error) {
+	if errors.Is(err, store.ErrBinanceObservationSuperseded) {
+		c.JSON(http.StatusConflict, gin.H{"error": "凭证或校验状态已更新，请刷新"})
+		return
+	}
+	logger.Warnf("Binance credential check persistence failed: %v", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "无法保存凭证校验结果"})
 }
 
 // DeleteBinanceCredentials 删除凭证
@@ -2713,33 +2709,6 @@ func (h *CopyTradeHandler) ListBinanceCredentialsAffectedTraders(c *gin.Context)
 		"trader_ids": ids,
 		"count":      len(ids),
 	})
-}
-
-// validateBinanceCredsByLabel 临时构造一个 Provider 调用 ValidateCredentials 探活
-//
-// 注意：临时实例与运行中的 Provider 不共享缓存，仅用于一次性探活。
-// 不会影响在跑的 trader（它们仍按自己 Provider 的缓存运行）。
-func (h *CopyTradeHandler) validateBinanceCredsByLabel(label string) (status, errMsg, userID string) {
-	creds, err := h.store.BinanceCreds().Get(label)
-	if err != nil {
-		return store.BinanceCredsStatusError, err.Error(), ""
-	}
-	if creds == nil || strings.TrimSpace(creds.P20T) == "" || strings.TrimSpace(creds.CSRFToken) == "" {
-		return store.BinanceCredsStatusUnknown, "credentials not configured", ""
-	}
-
-	// 用临时 BinanceProvider（带本地凭证）调用 ValidateCredentials
-	probe := copytrade.NewBinanceProvider(creds.P20T, creds.CSRFToken)
-	if verr := probe.ValidateCredentials(); verr != nil {
-		if errors.Is(verr, copytrade.ErrBinanceCredentialsExpired) {
-			return store.BinanceCredsStatusExpired, verr.Error(), ""
-		}
-		return store.BinanceCredsStatusError, verr.Error(), ""
-	}
-
-	// 探活成功：再调一次 get-user-base-info 拿 userId（用于显示绑定的币安账号）
-	uid := probe.FetchedBinanceUserID()
-	return store.BinanceCredsStatusValid, "", uid
 }
 
 // extractBinanceCredentialsFromCurl 从浏览器复制的 cURL 文本中提取 p20t / csrftoken

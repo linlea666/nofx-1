@@ -46,6 +46,8 @@ type CopyTradeSourceIncident struct {
 	RecoveryMailAttempts    int
 	RecoveryMailLastAttempt *time.Time
 	RecoveryMailNextAttempt *time.Time
+	MailClaim               string
+	MailKind                string
 }
 
 type SourceIncidentObservation struct {
@@ -109,6 +111,9 @@ func (s *CopyTradeStore) initSourceIncidentTable() error {
 	if err := ensureSQLiteColumn(s.db, "copy_trade_source_incidents", "frozen_mail_sent_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureSQLiteColumn(s.db, "copy_trade_source_incidents", "mail_claim", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	// Existing releases used frozen_mail_status='SENT' as the durable proof of
 	// a delivered outage notification. Preserve that proof when introducing
 	// reminder counts, otherwise an old open incident would never remind and a
@@ -148,7 +153,7 @@ const sourceIncidentSelect = `id,scope_key,scope_kind,status,cause,last_error,
 	frozen_mail_sent_count,
 	CAST(frozen_mail_last_attempt_at AS TEXT),CAST(frozen_mail_next_attempt_at AS TEXT),
 	recovery_mail_status,recovery_mail_attempts,
-	CAST(recovery_mail_last_attempt_at AS TEXT),CAST(recovery_mail_next_attempt_at AS TEXT)`
+	CAST(recovery_mail_last_attempt_at AS TEXT),CAST(recovery_mail_next_attempt_at AS TEXT),mail_claim`
 
 func scanSourceIncident(scanner interface{ Scan(...interface{}) error }) (*CopyTradeSourceIncident, error) {
 	var out CopyTradeSourceIncident
@@ -156,7 +161,7 @@ func scanSourceIncident(scanner interface{ Scan(...interface{}) error }) (*CopyT
 	if err := scanner.Scan(&out.ID, &out.ScopeKey, &out.ScopeKind, &out.Status, &out.Cause, &out.LastError,
 		&opened, &failed, &recovering, &closed, &out.HealthySnapshots, &out.FailureCount,
 		&out.FrozenMailStatus, &out.FrozenMailAttempts, &out.FrozenMailSentCount, &frozenLast, &frozenNext,
-		&out.RecoveryMailStatus, &out.RecoveryMailAttempts, &recoveryLast, &recoveryNext); err != nil {
+		&out.RecoveryMailStatus, &out.RecoveryMailAttempts, &recoveryLast, &recoveryNext, &out.MailClaim); err != nil {
 		return nil, err
 	}
 	if parsed := parseOptionalSQLiteTime(opened); parsed != nil {
@@ -204,6 +209,17 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 		return nil, "", err
 	}
 	defer tx.Rollback()
+	incident, action, err := recordSourceIncidentTx(ctx, tx, obs, false)
+	if err != nil {
+		return nil, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	return incident, action, nil
+}
+
+func recordSourceIncidentTx(ctx context.Context, tx *sql.Tx, obs SourceIncidentObservation, login bool) (*CopyTradeSourceIncident, string, error) {
 	incident, err := getLatestSourceIncidentTx(ctx, tx, obs.ScopeKey)
 	if err != nil {
 		return nil, "", err
@@ -232,7 +248,7 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 				return nil, "", err
 			}
 		} else {
-			clearDelayedFirstNotice := obs.InitialNotificationDelay <= 0 && incident.FrozenMailSentCount == 0
+			clearDelayedFirstNotice := obs.InitialNotificationDelay <= 0 && incident.FrozenMailSentCount == 0 && (!login || incident.FrozenMailStatus == "PENDING")
 			if _, err = tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET status='OPEN',cause=?,last_error=?,last_failure_at=?,
 				recovery_started_at=NULL,healthy_snapshots=0,failure_count=failure_count+1,
 				frozen_mail_next_attempt_at=CASE WHEN ? THEN NULL ELSE frozen_mail_next_attempt_at END,updated_at=? WHERE id=?`,
@@ -245,9 +261,6 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 			}
 		}
 	} else if incident == nil {
-		if err = tx.Commit(); err != nil {
-			return nil, "", err
-		}
 		return nil, "", nil
 	} else if incident.Status != SourceIncidentClosed {
 		if _, err = tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET status='RECOVERING',
@@ -259,13 +272,13 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 		if err != nil {
 			return nil, "", err
 		}
-		if incident.HealthySnapshots >= sourceIncidentHealthySnapshots && !incident.LastFailureAt.IsZero() &&
+		if login || incident.HealthySnapshots >= sourceIncidentHealthySnapshots && !incident.LastFailureAt.IsZero() &&
 			obs.ObservedAt.Sub(incident.LastFailureAt) >= sourceIncidentRecoveryStableAfter {
 			if _, err = tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET status='CLOSED',closed_at=?,
-				frozen_mail_status=CASE WHEN frozen_mail_sent_count>0 THEN 'SENT' ELSE 'CANCELLED' END,
-				frozen_mail_next_attempt_at=NULL,
+				frozen_mail_status=CASE WHEN frozen_mail_sent_count>0 THEN 'SENT' WHEN ? THEN frozen_mail_status ELSE 'CANCELLED' END,
+				frozen_mail_next_attempt_at=CASE WHEN ? AND frozen_mail_sent_count=0 THEN frozen_mail_next_attempt_at ELSE NULL END,
 				recovery_mail_status=CASE WHEN frozen_mail_sent_count>0 THEN 'PENDING' ELSE 'CANCELLED' END,
-				updated_at=? WHERE id=? AND status='RECOVERING'`, nowValue, nowValue, incident.ID); err != nil {
+				updated_at=? WHERE id=? AND status='RECOVERING'`, nowValue, login, login, nowValue, incident.ID); err != nil {
 				return nil, "", err
 			}
 			incident, err = scanSourceIncident(tx.QueryRowContext(ctx, `SELECT `+sourceIncidentSelect+` FROM copy_trade_source_incidents WHERE id=?`, incident.ID))
@@ -281,6 +294,10 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 			return nil, "", err
 		}
 	}
+	// Login mail is claimed by its durable worker after commit.
+	if login {
+		return incident, "", nil
+	}
 	action, err := claimSourceIncidentMailTx(ctx, tx, incident, obs.ObservedAt)
 	if err != nil {
 		return nil, "", err
@@ -290,9 +307,6 @@ func (s *CopyTradeStore) RecordSourceIncidentObservationContext(ctx context.Cont
 		if err != nil {
 			return nil, "", err
 		}
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, "", err
 	}
 	return incident, action, nil
 }
@@ -317,7 +331,7 @@ func claimSourceIncidentMailTx(ctx context.Context, tx *sql.Tx, incident *CopyTr
 	kind := ""
 	if incident.Status == SourceIncidentClosed && sourceIncidentMailDue(incident.RecoveryMailStatus, incident.RecoveryMailNextAttempt, incident.RecoveryMailLastAttempt, now, false) {
 		kind = SourceIncidentMailRecovered
-	} else if incident.Status == SourceIncidentOpen && sourceIncidentMailDue(incident.FrozenMailStatus, incident.FrozenMailNextAttempt, incident.FrozenMailLastAttempt, now, true) {
+	} else if (incident.Status == SourceIncidentOpen || (strings.HasPrefix(incident.ScopeKey, binanceLoginPrefix) && incident.FrozenMailSentCount == 0)) && sourceIncidentMailDue(incident.FrozenMailStatus, incident.FrozenMailNextAttempt, incident.FrozenMailLastAttempt, now, true) {
 		kind = SourceIncidentMailFrozen
 	}
 	if kind == "" {
@@ -331,7 +345,7 @@ func claimSourceIncidentMailTx(ctx context.Context, tx *sql.Tx, incident *CopyTr
 	if kind == SourceIncidentMailFrozen {
 		allowedStatuses += ",'SENT'"
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET `+column+`_mail_status='CLAIMED',`+column+`_mail_last_attempt_at=?,updated_at=?
+	res, err := tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET `+column+`_mail_status='CLAIMED',mail_claim=lower(hex(randomblob(16))),`+column+`_mail_last_attempt_at=?,updated_at=?
 		WHERE id=? AND `+column+`_mail_status IN (`+allowedStatuses+`)`,
 		formatSourceHealthTime(&now), formatSourceHealthTime(&now), incident.ID)
 	if err != nil {
@@ -359,6 +373,10 @@ func (s *CopyTradeStore) MarkSourceIncidentMailDelivery(id int64, kind, delivery
 }
 
 func (s *CopyTradeStore) MarkSourceIncidentMailDeliveryContext(ctx context.Context, id int64, kind, delivery, message string, at time.Time, policy SourceIncidentMailPolicy) error {
+	return s.markSourceMail(ctx, id, kind, delivery, message, at, policy, "")
+}
+
+func (s *CopyTradeStore) markSourceMail(ctx context.Context, id int64, kind, delivery, message string, at time.Time, policy SourceIncidentMailPolicy, claim string) error {
 	if id <= 0 {
 		return fmt.Errorf("invalid source incident mail delivery")
 	}
@@ -378,8 +396,17 @@ func (s *CopyTradeStore) MarkSourceIncidentMailDeliveryContext(ctx context.Conte
 	status := strings.ToUpper(strings.TrimSpace(delivery))
 	next := interface{}(nil)
 	var attempts, sentCount int
-	if err := s.db.QueryRowContext(ctx, `SELECT `+column+`_mail_attempts,frozen_mail_sent_count FROM copy_trade_source_incidents WHERE id=?`, id).Scan(&attempts, &sentCount); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	var currentClaim, currentStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT `+column+`_mail_attempts,frozen_mail_sent_count,mail_claim,`+column+`_mail_status FROM copy_trade_source_incidents WHERE id=?`, id).Scan(&attempts, &sentCount, &currentClaim, &currentStatus); err != nil {
+		return err
+	}
+	if claim != "" && (claim != currentClaim || (currentStatus != "CLAIMED" && currentStatus != "QUEUED")) {
+		return nil
 	}
 	switch status {
 	case "SENT":
@@ -403,6 +430,8 @@ func (s *CopyTradeStore) MarkSourceIncidentMailDeliveryContext(ctx context.Conte
 	case "QUEUED":
 		nextAt := at.Add(sourceIncidentClaimTTL)
 		next = formatSourceHealthTime(&nextAt)
+	case "CANCELED":
+		status = "CANCELLED"
 	case "RATE_LIMITED":
 		status = "FAILED"
 		nextAt := at.Add(time.Minute)
@@ -418,11 +447,22 @@ func (s *CopyTradeStore) MarkSourceIncidentMailDeliveryContext(ctx context.Conte
 	if kind == SourceIncidentMailFrozen && status == "SENT" {
 		sentIncrement = 1
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET `+column+`_mail_status=?,`+column+`_mail_attempts=`+column+`_mail_attempts+CASE WHEN ? IN ('SENT','FAILED') THEN 1 ELSE 0 END,
+	_, err = tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET `+column+`_mail_status=?,`+column+`_mail_attempts=`+column+`_mail_attempts+CASE WHEN ? IN ('SENT','FAILED') THEN 1 ELSE 0 END,
 		frozen_mail_sent_count=frozen_mail_sent_count+?,
 		`+column+`_mail_last_attempt_at=?,`+column+`_mail_next_attempt_at=?,last_error=CASE WHEN ?<>'' THEN ? ELSE last_error END,updated_at=? WHERE id=?`,
 		status, status, sentIncrement, formatSourceHealthTime(&at), next, message, message, formatSourceHealthTime(&at), id)
-	return err
+	if err != nil {
+		return err
+	}
+	// A short outage can recover while its first SMTP attempt is in flight.
+	if claim != "" && kind == SourceIncidentMailFrozen && status == "SENT" && sentCount == 0 {
+		_, err = tx.ExecContext(ctx, `UPDATE copy_trade_source_incidents SET recovery_mail_status='PENDING',frozen_mail_next_attempt_at=NULL
+			WHERE id=? AND status='CLOSED' AND recovery_mail_status='CANCELLED'`, id)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *CopyTradeStore) ListSourceIncidentMembers(id int64) ([]string, error) {

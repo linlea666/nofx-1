@@ -73,6 +73,10 @@ func (d *sourceIncidentNotificationDispatcher) runObservations() {
 			logger.Warnf("⚠️ [%s] 异步保存 Binance 数据源事故失败，将由后续观察重试: %v", job.engine.traderID, err)
 			continue
 		}
+		if job.observation.ScopeKey == job.engine.localLoginScope() {
+			pending := incident != nil && (incident.Status != store.SourceIncidentClosed || (incident.RecoveryMailStatus != "SENT" && incident.RecoveryMailStatus != "CANCELLED"))
+			job.engine.localLoginPending.Store(pending)
+		}
 		if action != "" {
 			d.enqueueNotification(sourceIncidentNotificationJob{
 				engine: job.engine, incident: incident, kind: action, health: job.health, now: job.observation.ObservedAt,

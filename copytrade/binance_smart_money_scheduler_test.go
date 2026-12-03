@@ -137,7 +137,7 @@ func TestBinanceWebRateLimitCodeDetection(t *testing.T) {
 		`{"code":"100001005"}`:        false,
 		`not json`:                    false,
 	} {
-		if got := isBinanceWebRateLimited([]byte(body)); got != want {
+		if got := binanceWebRateLimitCodes[binanceWebCode([]byte(body))]; got != want {
 			t.Fatalf("isBinanceWebRateLimited(%s)=%v want %v", body, got, want)
 		}
 	}

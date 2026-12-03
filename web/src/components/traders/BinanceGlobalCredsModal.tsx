@@ -40,7 +40,7 @@ const STATUS_META: Record<
 }
 
 function formatTime(s: string): string {
-  if (!s) return '—'
+  if (!s || s.startsWith('0001-01-01')) return '—'
   try {
     const d = new Date(s)
     if (isNaN(d.getTime()) || d.getTime() === 0) return '—'
@@ -92,6 +92,30 @@ export function BinanceGlobalCredsModal({ isOpen, onClose }: Props) {
       setParseHint('')
     }
   }, [isOpen])
+
+  // Refresh the local database view only. This endpoint never probes Binance.
+  useEffect(() => {
+    if (!isOpen || loading || saving || testing) return
+    let active = true
+    let pending = false
+    const timer = window.setInterval(async () => {
+      if (pending || document.visibilityState !== 'visible') return
+      pending = true
+      try {
+        const list = await api.listBinanceCredentials()
+        if (active)
+          setCreds(list.find((item) => item.label === 'default') ?? null)
+      } catch {
+        // Keep the last confirmed result and retry on the next interval.
+      } finally {
+        pending = false
+      }
+    }, 30_000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [isOpen, loading, saving, testing])
 
   const handleParseCurl = () => {
     if (!curlInput.trim()) {
@@ -235,7 +259,7 @@ export function BinanceGlobalCredsModal({ isOpen, onClose }: Props) {
             {/* 当前状态卡片 */}
             <div className="bg-[#0B0E11] border border-[#2B3139] rounded-lg p-4">
               <div className="flex items-center justify-between mb-3">
-                <span className="text-sm text-[#848E9C]">当前状态</span>
+                <span className="text-sm text-[#848E9C]">最近确认的状态</span>
                 {statusMeta && StatusIcon && (
                   <span
                     className="flex items-center gap-1.5 text-sm font-medium"
@@ -259,7 +283,7 @@ export function BinanceGlobalCredsModal({ isOpen, onClose }: Props) {
                     </div>
                   </div>
                   <div>
-                    <div className="text-[#848E9C] mb-0.5">最后校验</div>
+                    <div className="text-[#848E9C] mb-0.5">最近校验时间</div>
                     <div className="font-mono text-[#EAECEF]">
                       {formatTime(creds.last_validated_at)}
                     </div>

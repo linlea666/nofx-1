@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nofx/decision"
@@ -65,6 +66,7 @@ type Engine struct {
 
 	// Binance 全局凭证加载器（仅 ProviderType=binance 时生效；nil 时走旧的 config 字段路径）
 	binanceCredLoader BinanceCredentialsLoader
+	localLoginPending atomic.Bool
 
 	// FollowCoin 全局 token 加载器（仅 ProviderType=followcoin 时生效）
 	followCoinTokenLoader FollowCoinTokenLoader
@@ -302,8 +304,17 @@ func (e *Engine) reportBinanceCredentialsExpired(err error, where string) bool {
 	}
 	logger.Warnf("🔐 [%s] Binance 跟单凭证未配置或已过期 | portfolioId=%s where=%s",
 		e.traderID, e.config.LeaderID, where)
+	var shared *sharedBinanceAuthFailure
+	if errors.As(err, &shared) && e.store != nil {
+		if !shared.reported {
+			queueBinanceLoginFailure(e.store, *shared, e.traderID, e.config.LeaderID)
+		}
+		return true
+	}
+	// Missing or trader-local fallback credentials have no shared revision.
+	// Keep the trader alert without changing the shared login or its mail.
 	e.enqueueSourceIncidentObservation(store.SourceIncidentObservation{
-		ScopeKey: smartMoneyCredentialIncidentScope, ScopeKind: store.SourceIncidentScopeCredential,
+		ScopeKey: e.localLoginScope(), ScopeKind: store.SourceIncidentScopeLeader,
 		TraderID: e.traderID, LeaderID: e.config.LeaderID, Cause: store.SourceHealthAuthFailed,
 		Error: message, Failed: true, ObservedAt: now,
 	}, &store.CopyTradeSourceHealth{
@@ -311,6 +322,8 @@ func (e *Engine) reportBinanceCredentialsExpired(err error, where string) bool {
 	})
 	return true
 }
+
+func (e *Engine) localLoginScope() string { return "binance:local-login:" + e.traderID }
 
 // buildBinanceCredsExpiredAlertBody 构造凭证过期告警 body
 // 抽到独立函数便于单元测试 + 多触发点复用
@@ -392,6 +405,22 @@ func (e *Engine) GetStats() *EngineStats {
 // SetStore 设置数据库存储（用于仓位映射）
 func (e *Engine) SetStore(st *store.Store) {
 	e.store = st
+	// Observe the authenticated response before a provider can legitimately
+	// substitute a cached portfolio detail. This hook belongs only to live engines.
+	var auth *BinanceProvider
+	switch p := e.provider.(type) {
+	case *BinanceProvider:
+		auth = p
+	case *BinanceSmartMoneyProvider:
+		auth = p.auth
+	}
+	if auth != nil && st != nil && e.config != nil {
+		// The first healthy snapshot also reconciles any pre-restart local incident.
+		e.localLoginPending.Store(true)
+		traderID, leaderID := e.traderID, e.config.LeaderID
+		auth.onAuthFailure = func(f sharedBinanceAuthFailure) { queueBinanceLoginFailure(st, f, traderID, leaderID) }
+	}
+
 }
 
 // requiresStartupBaseline reports sources that must not start without a
@@ -597,7 +626,7 @@ func (e *Engine) recordSmartMoneySourceHealth() bool {
 	return recovered
 }
 
-const smartMoneyCredentialIncidentScope = "binance:web-credential:" + DefaultBinanceCredentialsLabel
+const smartMoneyCredentialIncidentScope = store.BinanceRateLimitScope
 
 // recordSmartMoneySourceIncident deliberately separates the hot-path health
 // row from the human-notification lifecycle. A complete snapshot restores the
@@ -693,7 +722,12 @@ func (e *Engine) notifySmartMoneySourceIncident(incident *store.CopyTradeSourceI
 		if incident.FrozenMailSentCount > 0 {
 			title = "Binance 跟单凭证仍未恢复提醒"
 		}
-		body = buildBinanceCredsExpiredAlertBody(DefaultBinanceCredentialsLabel, e.traderID, health.LeaderID, incident.LastError, displayNames)
+		if incident.ScopeKey == e.localLoginScope() {
+			title = "Binance 交易员备用凭证未配置或已失效"
+			body = fmt.Sprintf("事故 #%d\n交易员：%s\n领航员：%s\n请检查该交易员使用的凭证或配置全局共享凭证。", incident.ID, e.traderID, health.LeaderID)
+		} else {
+			body = buildBinanceCredsExpiredAlertBody(DefaultBinanceCredentialsLabel, e.traderID, health.LeaderID, incident.LastError, displayNames)
+		}
 	}
 	severity := store.CopyEventSeverityError
 	status := "failed"
@@ -3582,6 +3616,10 @@ func (e *Engine) syncLeaderState() (syncErr error) {
 		return fmt.Errorf("follow group source snapshot: %w", err)
 	}
 	e.recordSmartMoneySourceHealth()
+	if e.localLoginPending.Load() {
+		e.enqueueSourceIncidentObservation(store.SourceIncidentObservation{ScopeKey: e.localLoginScope(), ScopeKind: store.SourceIncidentScopeLeader, TraderID: e.traderID, LeaderID: e.config.LeaderID, Healthy: true, ObservedAt: checkedAt},
+			&store.CopyTradeSourceHealth{TraderID: e.traderID, LeaderID: e.config.LeaderID, Status: store.SourceHealthHealthy})
+	}
 
 	e.leaderStateMu.Lock()
 	e.leaderState = state
