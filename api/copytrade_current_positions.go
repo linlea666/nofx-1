@@ -155,11 +155,11 @@ func (h *CopyTradeHandler) PreviewCurrentPositions(c *gin.Context) {
 
 // validateCurrentCopyOptionsRequest checks the selection and price rule of an
 // enabled registration before the trader endpoint persists anything.
-func validateCurrentCopyOptionsRequest(enabled *bool, selection []store.CurrentPositionCopySelection, minPct, manualPct *float64) error {
+func validateCurrentCopyOptionsRequest(enabled *bool, selection []store.CurrentPositionCopySelection, minPct, manualPct, waitHours *float64) error {
 	if enabled == nil || !*enabled {
 		return nil
 	}
-	return store.ValidateCurrentCopyOptions(&store.CopyTradeConfig{CopyCurrentPositionsSelection: selection, CopyCurrentMinAdvantagePct: minPct, CopyCurrentManualMaxDisadvantagePct: manualPct})
+	return store.ValidateCurrentCopyOptions(&store.CopyTradeConfig{CopyCurrentPositionsSelection: selection, CopyCurrentMinAdvantagePct: minPct, CopyCurrentManualMaxDisadvantagePct: manualPct, CopyCurrentPriceWaitHours: waitHours})
 }
 
 // Validate before the general trader endpoint saves unrelated trader fields.

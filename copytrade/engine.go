@@ -51,6 +51,11 @@ type Engine struct {
 	// a source without venue open times (see currentCopyOpenedMS).
 	currentCopyAnchorMu sync.Mutex
 	currentCopyAnchors  map[string]currentCopyAnchor
+	// currentCopyPrice is the follower venue price used to watch WAITING
+	// one-shot copies; currentCopyWaitRetry spaces out fresh previews of a
+	// waiting task whose promotion did not go through.
+	currentCopyPrice     func(string) (float64, error)
+	currentCopyWaitRetry map[int64]time.Time
 	// Only reservations that this Engine failed BEFORE decision-channel handoff
 	// enter this set. Ordinary RESERVED work remains owned by its queued consumer.
 	reservationFailureMu        sync.Mutex

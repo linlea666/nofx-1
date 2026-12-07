@@ -4,6 +4,9 @@ import {
   newCurrentPositionCopyRequestId,
   pendingCurrentCopyOptions,
   DEFAULT_MANUAL_MAX_DISADVANTAGE_PCT,
+  DEFAULT_PRICE_WAIT_HOURS,
+  PRICE_WAIT_HOURS_MAX,
+  PRICE_WAIT_HOURS_MIN,
 } from '../lib/currentPositionCopy'
 import { useState, useEffect } from 'react'
 import type {
@@ -278,6 +281,8 @@ interface FormState {
   copy_current_price_filter_enabled: boolean
   copy_current_min_advantage_pct: number
   copy_current_manual_max_disadvantage_pct: number
+  copy_current_wait_for_price: boolean
+  copy_current_price_wait_hours: number
   current_position_copy?: CopyTradeConfig['current_position_copy']
   copy_ratio: number
   copy_sync_leverage: boolean
@@ -396,6 +401,8 @@ export function TraderConfigModal({
     copy_current_min_advantage_pct: 0,
     copy_current_manual_max_disadvantage_pct:
       DEFAULT_MANUAL_MAX_DISADVANTAGE_PCT,
+    copy_current_wait_for_price: false,
+    copy_current_price_wait_hours: DEFAULT_PRICE_WAIT_HOURS,
     current_position_copy: undefined,
     copy_sync_leverage: true,
     copy_sync_margin_mode: true, // 默认同步保证金模式
@@ -883,6 +890,8 @@ export function TraderConfigModal({
         copy_current_min_advantage_pct: 0,
         copy_current_manual_max_disadvantage_pct:
           DEFAULT_MANUAL_MAX_DISADVANTAGE_PCT,
+        copy_current_wait_for_price: false,
+        copy_current_price_wait_hours: DEFAULT_PRICE_WAIT_HOURS,
         current_position_copy: undefined,
         copy_sync_leverage: true,
         copy_sync_margin_mode: true, // 默认同步保证金模式
@@ -1185,6 +1194,18 @@ export function TraderConfigModal({
           window.alert('手选最大劣势须在 0% 到 20% 之间')
           return
         }
+        const waitHours = formData.copy_current_price_wait_hours
+        if (
+          formData.copy_current_wait_for_price &&
+          (!Number.isFinite(waitHours) ||
+            waitHours < PRICE_WAIT_HOURS_MIN ||
+            waitHours > PRICE_WAIT_HOURS_MAX)
+        ) {
+          window.alert(
+            `等待价格达标的最长时间须在 ${PRICE_WAIT_HOURS_MIN} 到 ${PRICE_WAIT_HOURS_MAX} 小时之间`
+          )
+          return
+        }
       }
       // M18：跟单金额阈值合法性（max=0 表示不预警，允许）
       if (
@@ -1261,6 +1282,10 @@ export function TraderConfigModal({
                   formData.copy_current_min_advantage_pct,
                 copy_current_manual_max_disadvantage_pct:
                   formData.copy_current_manual_max_disadvantage_pct,
+                copy_current_wait_for_price:
+                  formData.copy_current_wait_for_price,
+                copy_current_price_wait_hours:
+                  formData.copy_current_price_wait_hours,
               }
             : {}),
           sync_leverage: formData.copy_sync_leverage,
@@ -2425,6 +2450,8 @@ export function TraderConfigModal({
                       manualMaxDisadvantagePct={
                         formData.copy_current_manual_max_disadvantage_pct
                       }
+                      waitForPrice={formData.copy_current_wait_for_price}
+                      priceWaitHours={formData.copy_current_price_wait_hours}
                       onOptionsChange={(options) =>
                         setFormData((prev) => {
                           const priceChanged =
@@ -2442,11 +2469,18 @@ export function TraderConfigModal({
                             copy_current_manual_max_disadvantage_pct:
                               options.manualMaxDisadvantagePct ??
                               prev.copy_current_manual_max_disadvantage_pct,
+                            copy_current_wait_for_price:
+                              options.waitForPrice ??
+                              prev.copy_current_wait_for_price,
+                            copy_current_price_wait_hours:
+                              options.priceWaitHours ??
+                              prev.copy_current_price_wait_hours,
                             // A price-rule change re-defaults the ticks to the
                             // positions that qualify under the new rule.
                             copy_current_positions_selection: priceChanged
                               ? undefined
-                              : options.selection,
+                              : (options.selection ??
+                                prev.copy_current_positions_selection),
                           }
                         })
                       }

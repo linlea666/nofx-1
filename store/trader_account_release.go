@@ -51,7 +51,7 @@ func cancelArchivedWorkTx(tx *sql.Tx, traderID string) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE copy_trade_current_position_tasks SET status='SKIPPED',reason='TRADER_ARCHIVED'
- WHERE trader_id=? AND status='READY' AND (intent_id=0 OR intent_id IN (
+ WHERE trader_id=? AND status IN ('READY','WAITING') AND (intent_id=0 OR intent_id IN (
  SELECT id FROM copy_trade_execution_intents WHERE trader_id=? AND reason_code='TRADER_ARCHIVED_PRE_SUBMIT'))`, traderID, traderID); err != nil {
 		return err
 	}

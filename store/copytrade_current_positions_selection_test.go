@@ -178,3 +178,13 @@ func TestCurrentPositionCopyNoFillStaysSelectableButOtherSkipsDoNot(t *testing.T
 		t.Fatalf("other skip reasons must stay blocked: %q", reason)
 	}
 }
+
+func TestCurrentPositionCopyPriceWaitHoursBounds(t *testing.T) {
+	for hours, ok := range map[float64]bool{1: true, 24: true, 168: true, 0.5: false, 169: false, -1: false} {
+		h := hours
+		err := ValidateCurrentCopyOptions(&CopyTradeConfig{CopyCurrentPriceWaitHours: &h})
+		if (err == nil) != ok {
+			t.Fatalf("hours=%v err=%v", hours, err)
+		}
+	}
+}

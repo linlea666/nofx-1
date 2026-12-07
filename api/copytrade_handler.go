@@ -1372,6 +1372,9 @@ type CopyTradeConfigRequest struct {
 	Enabled                       bool                                 `json:"enabled"`
 	// 复制当前仓位：手选仓位可接受的最大价格劣势（%）
 	CopyCurrentManualMaxDisadvantagePct *float64 `json:"copy_current_manual_max_disadvantage_pct,omitempty"`
+	// 复制当前仓位：价格未达标时等待达标自动复制，及最长等待小时数
+	CopyCurrentWaitForPrice   *bool    `json:"copy_current_wait_for_price,omitempty"`
+	CopyCurrentPriceWaitHours *float64 `json:"copy_current_price_wait_hours,omitempty"`
 	// 按领航员价格择价执行与超额纠偏（未传则保留原值）
 	CopyPriceToleranceMajorPct   *float64 `json:"copy_price_tolerance_major_pct,omitempty"`
 	CopyPriceToleranceAltPct     *float64 `json:"copy_price_tolerance_alt_pct,omitempty"`
@@ -1678,7 +1681,7 @@ func (h *CopyTradeHandler) SaveConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := validateCurrentCopyOptionsRequest(req.CopyCurrentPositionsOnce, req.CopyCurrentPositionsSelection, req.CopyCurrentMinAdvantagePct, req.CopyCurrentManualMaxDisadvantagePct); err != nil {
+	if err := validateCurrentCopyOptionsRequest(req.CopyCurrentPositionsOnce, req.CopyCurrentPositionsSelection, req.CopyCurrentMinAdvantagePct, req.CopyCurrentManualMaxDisadvantagePct, req.CopyCurrentPriceWaitHours); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -1710,6 +1713,8 @@ func (h *CopyTradeHandler) SaveConfig(c *gin.Context) {
 	config.CopyCurrentPriceFilterEnabled = req.CopyCurrentPriceFilterEnabled
 	config.CopyCurrentMinAdvantagePct = req.CopyCurrentMinAdvantagePct
 	config.CopyCurrentManualMaxDisadvantagePct = req.CopyCurrentManualMaxDisadvantagePct
+	config.CopyCurrentWaitForPrice = req.CopyCurrentWaitForPrice
+	config.CopyCurrentPriceWaitHours = req.CopyCurrentPriceWaitHours
 	config.CopyPriceToleranceMajorPct = req.CopyPriceToleranceMajorPct
 	config.CopyPriceToleranceAltPct = req.CopyPriceToleranceAltPct
 	config.CopyTakeProfitMaxWaitSeconds = req.CopyTakeProfitMaxWaitSeconds

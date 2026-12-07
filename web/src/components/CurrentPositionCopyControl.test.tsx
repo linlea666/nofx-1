@@ -330,6 +330,145 @@ describe('one-time current-position copy', () => {
       ],
     })
   })
+  it('lets price-missed rows be picked to wait for price, without accepting a worse price', async () => {
+    const mixed: CurrentPositionCopyPreview = {
+      ...preview,
+      positions: [
+        {
+          ...preview.positions[0],
+          leader_pos_id: 'b',
+          symbol: 'BTCUSDT',
+          side: 'short',
+          leader_entry_price: 100,
+          reference_price: 99.66,
+          price_manual_only: true,
+        },
+        {
+          ...preview.positions[0],
+          id: 2,
+          leader_pos_id: 'f',
+          symbol: 'FARUSDT',
+          side: 'short',
+          leader_entry_price: 100,
+          reference_price: 90,
+          status: 'SKIPPED',
+          reason: 'PRICE_NOT_FAVORABLE',
+        },
+        {
+          ...preview.positions[0],
+          id: 3,
+          leader_pos_id: 'e',
+          symbol: 'ETHUSDT',
+          status: 'SKIPPED',
+          reason: 'ALREADY_PARTICIPATED_OR_UNSETTLED',
+        },
+      ],
+    }
+    vi.mocked(httpClient.post).mockResolvedValue({ success: true, data: mixed })
+    const onOptionsChange = vi.fn()
+    render(
+      <CurrentPositionCopyControl
+        {...props}
+        enabled
+        priceFilterEnabled
+        manualMaxDisadvantagePct={1}
+        waitForPrice
+        selection={[]}
+        onOptionsChange={onOptionsChange}
+      />
+    )
+    expect(
+      await screen.findByText(
+        '优势 -0.34% 未达最低优势 0%：勾选后启动将等待达标再自动复制'
+      )
+    ).toBeVisible()
+    expect(screen.getByLabelText('最长等待小时数')).toBeEnabled()
+    expect(screen.getByLabelText('复制 ETHUSDT')).toBeDisabled()
+    const far = screen.getByLabelText('复制 FARUSDT')
+    expect(far).toBeEnabled()
+    fireEvent.click(far)
+    expect(onOptionsChange).toHaveBeenLastCalledWith({
+      selection: [{ leader_pos_id: 'f', opened_ms: 1790000000000 }],
+    })
+    fireEvent.click(screen.getByLabelText('复制 BTCUSDT'))
+    expect(onOptionsChange).toHaveBeenLastCalledWith({
+      selection: [{ leader_pos_id: 'b', opened_ms: 1790000000000 }],
+    })
+  })
+
+  it('turning price waiting on keeps the ticks and drops the worse-price acceptance', async () => {
+    vi.mocked(httpClient.post).mockResolvedValue({
+      success: true,
+      data: {
+        ...preview,
+        positions: [
+          preview.positions[0],
+          {
+            ...preview.positions[0],
+            id: 2,
+            leader_pos_id: 's',
+            symbol: 'SUSDT',
+            price_manual_only: true,
+          },
+        ],
+      },
+    })
+    const onOptionsChange = vi.fn()
+    render(
+      <CurrentPositionCopyControl
+        {...props}
+        enabled
+        priceFilterEnabled
+        manualMaxDisadvantagePct={1}
+        selection={[
+          { leader_pos_id: 'p', opened_ms: 1790000000000 },
+          {
+            leader_pos_id: 's',
+            opened_ms: 1790000000000,
+            accept_unfavorable: true,
+          },
+        ]}
+        onOptionsChange={onOptionsChange}
+      />
+    )
+    await screen.findByLabelText('复制 SUSDT')
+    fireEvent.click(screen.getByLabelText('价格未达标时等待，达标后自动复制'))
+    expect(onOptionsChange).toHaveBeenLastCalledWith({
+      waitForPrice: true,
+      selection: [
+        { leader_pos_id: 'p', opened_ms: 1790000000000 },
+        { leader_pos_id: 's', opened_ms: 1790000000000 },
+      ],
+    })
+  })
+
+  it('keeps price-missed rows locked when price waiting is off', async () => {
+    vi.mocked(httpClient.post).mockResolvedValue({
+      success: true,
+      data: {
+        ...preview,
+        positions: [
+          {
+            ...preview.positions[0],
+            status: 'SKIPPED',
+            reason: 'PRICE_NOT_FAVORABLE',
+          },
+        ],
+      },
+    })
+    render(
+      <CurrentPositionCopyControl
+        {...props}
+        enabled
+        priceFilterEnabled
+        selection={[]}
+        onOptionsChange={vi.fn()}
+      />
+    )
+    expect(await screen.findByLabelText('复制 ETHUSDT')).toBeDisabled()
+    expect(screen.getByLabelText('最长等待小时数')).toBeDisabled()
+  })
+
   it('generates distinct UUID v4 request identities without secure-context randomUUID', () => {
     const a = newCurrentPositionCopyRequestId(),
       b = newCurrentPositionCopyRequestId()

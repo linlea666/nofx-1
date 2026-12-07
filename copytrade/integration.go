@@ -743,6 +743,13 @@ func (ti *TraderIntegration) StartCopyTrading() error {
 		anchored := anchorCurrentCopyLifecycle(engineConfig.ProviderType, &snapshot, time.Now().UnixMilli())
 		return BuildCurrentPositionPreview(ti.store, ti.traderID, engineConfig.LeaderID, engineConfig.CopyRatio, anchored, ti.getEquityFunc()(), positions, prices.GetMarketPrice, resolver)
 	}
+	engine.currentCopyPrice = func(symbol string) (float64, error) {
+		prices, ok := ti.executor.(interface{ GetMarketPrice(string) (float64, error) })
+		if !ok {
+			return 0, fmt.Errorf("market query unavailable")
+		}
+		return prices.GetMarketPrice(symbol)
+	}
 	ti.engine = engine
 	engine.SetCopyGuardRiskExitBegin(ti.establishRiskExitGate)
 	engine.SetCopyGuardShadowFinalize(ti.finalizeCopyGuardPositionMarginShadow)

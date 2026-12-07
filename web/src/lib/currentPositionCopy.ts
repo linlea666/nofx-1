@@ -33,12 +33,18 @@ export function currentPositionCopySupported(
 // requests fall back to the defaults (filter on, not worse than leader entry,
 // positions up to 1% worse may be picked by hand).
 export const DEFAULT_MANUAL_MAX_DISADVANTAGE_PCT = 1
+// Keep in sync with store CurrentCopyPriceWaitHoursDefault and its bounds.
+export const DEFAULT_PRICE_WAIT_HOURS = 24
+export const PRICE_WAIT_HOURS_MIN = 1
+export const PRICE_WAIT_HOURS_MAX = 168
 
 export function pendingCurrentCopyOptions(cfg: CopyTradeConfig): {
   copy_current_positions_selection?: CurrentPositionCopySelection[]
   copy_current_price_filter_enabled: boolean
   copy_current_min_advantage_pct: number
   copy_current_manual_max_disadvantage_pct: number
+  copy_current_wait_for_price: boolean
+  copy_current_price_wait_hours: number
 } {
   const pending = cfg.current_position_copy
   if (
@@ -53,6 +59,8 @@ export function pendingCurrentCopyOptions(cfg: CopyTradeConfig): {
       copy_current_min_advantage_pct: 0,
       copy_current_manual_max_disadvantage_pct:
         DEFAULT_MANUAL_MAX_DISADVANTAGE_PCT,
+      copy_current_wait_for_price: false,
+      copy_current_price_wait_hours: DEFAULT_PRICE_WAIT_HOURS,
     }
   }
   return {
@@ -62,6 +70,9 @@ export function pendingCurrentCopyOptions(cfg: CopyTradeConfig): {
     copy_current_min_advantage_pct: pending.min_advantage_pct ?? 0,
     copy_current_manual_max_disadvantage_pct:
       pending.manual_max_disadvantage_pct ?? 0,
+    copy_current_wait_for_price: pending.wait_for_price ?? false,
+    copy_current_price_wait_hours:
+      pending.price_wait_hours || DEFAULT_PRICE_WAIT_HOURS,
   }
 }
 

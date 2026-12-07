@@ -45,6 +45,16 @@ const (
 	currentCopyMinAdvantagePctCeiling = 50.0
 	// Upper bound of the price disadvantage an operator may accept per position.
 	currentCopyManualMaxDisadvantagePctCeiling = 20.0
+
+	// Price-wait bounds (hours); an unset wait uses the default.
+	CurrentCopyPriceWaitHoursDefault = 24.0
+	currentCopyPriceWaitHoursFloor   = 1.0
+	currentCopyPriceWaitHoursCeiling = 168.0
+
+	// CurrentCopyTaskWaiting is a selected position whose price missed the
+	// minimum advantage at seal while the request waits for price. It holds no
+	// authorization: its mapping stays ignored until it is promoted to READY.
+	CurrentCopyTaskWaiting = "WAITING"
 )
 
 // CurrentPositionCopySelection is one operator-chosen leader lifecycle.
@@ -71,6 +81,10 @@ type CurrentPositionCopy struct {
 	// Copy-window progress anchor, see currentCopyWindowAnchor.
 	WindowAnchorAt           time.Time `json:"-"`
 	ManualMaxDisadvantagePct float64   `json:"manual_max_disadvantage_pct"`
+	WaitForPrice             bool      `json:"wait_for_price"`
+	PriceWaitHours           float64   `json:"price_wait_hours"`
+	// PriceWaitUntil (RFC3339, set at seal) ends the wait of WAITING tasks.
+	PriceWaitUntil string `json:"price_wait_until"`
 }
 type CurrentPositionCopyTask struct {
 	SnapshotAt     string  `json:"-"`
@@ -130,6 +144,9 @@ func (s *CopyTradeStore) initCurrentPositionCopyTables() error {
 		{"price_filter_enabled", "INTEGER NOT NULL DEFAULT 0"},
 		{"min_advantage_pct", "REAL NOT NULL DEFAULT 0"},
 		{"manual_max_disadvantage_pct", "REAL NOT NULL DEFAULT 0"},
+		{"wait_for_price", "INTEGER NOT NULL DEFAULT 0"},
+		{"price_wait_hours", "REAL NOT NULL DEFAULT 0"},
+		{"price_wait_until", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err = ensureSQLiteColumn(s.db, "copy_trade_current_position_requests", m.column, m.definition); err != nil {
 			return fmt.Errorf("migrate copy_trade_current_position_requests.%s: %w", m.column, err)
@@ -156,6 +173,12 @@ func validateCurrentCopyOptions(c *CopyTradeConfig) error {
 		v := *c.CopyCurrentManualMaxDisadvantagePct
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > currentCopyManualMaxDisadvantagePctCeiling {
 			return fmt.Errorf("手选仓位的最大价格劣势需在 0%% 到 %.0f%% 之间", currentCopyManualMaxDisadvantagePctCeiling)
+		}
+	}
+	if c.CopyCurrentPriceWaitHours != nil {
+		v := *c.CopyCurrentPriceWaitHours
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < currentCopyPriceWaitHoursFloor || v > currentCopyPriceWaitHoursCeiling {
+			return fmt.Errorf("等待价格达标的最长时间需在 %.0f 到 %.0f 小时之间", currentCopyPriceWaitHoursFloor, currentCopyPriceWaitHoursCeiling)
 		}
 	}
 	if c.CopyCurrentPositionsSelection != nil {
@@ -189,6 +212,16 @@ func writeCurrentCopyOptionsTx(tx *sql.Tx, requestID string, c *CopyTradeConfig)
 	}
 	if c.CopyCurrentManualMaxDisadvantagePct != nil {
 		if _, err := tx.Exec(`UPDATE copy_trade_current_position_requests SET manual_max_disadvantage_pct=? WHERE request_id=?`, *c.CopyCurrentManualMaxDisadvantagePct, requestID); err != nil {
+			return err
+		}
+	}
+	if c.CopyCurrentWaitForPrice != nil {
+		if _, err := tx.Exec(`UPDATE copy_trade_current_position_requests SET wait_for_price=? WHERE request_id=?`, *c.CopyCurrentWaitForPrice, requestID); err != nil {
+			return err
+		}
+	}
+	if c.CopyCurrentPriceWaitHours != nil {
+		if _, err := tx.Exec(`UPDATE copy_trade_current_position_requests SET price_wait_hours=? WHERE request_id=?`, *c.CopyCurrentPriceWaitHours, requestID); err != nil {
 			return err
 		}
 	}
@@ -279,12 +312,12 @@ func (s *CopyTradeStore) ActiveCurrentPositionCopy(traderID string) (*CurrentPos
 }
 func (s *CopyTradeStore) currentPositionCopy(traderID string, activeOnly bool) (*CurrentPositionCopy, error) {
 	r := &CurrentPositionCopy{Tasks: []CurrentPositionCopyTask{}}
-	query := `SELECT request_id,status,reason,created_at,snapshot_at,selection_mode,price_filter_enabled,min_advantage_pct,manual_max_disadvantage_pct FROM copy_trade_current_position_requests WHERE trader_id=?`
+	query := `SELECT request_id,status,reason,created_at,snapshot_at,selection_mode,price_filter_enabled,min_advantage_pct,manual_max_disadvantage_pct,wait_for_price,price_wait_hours,price_wait_until FROM copy_trade_current_position_requests WHERE trader_id=?`
 	if activeOnly {
 		query += ` AND status IN ('PENDING','SEALED')`
 	}
 	query += ` ORDER BY rowid DESC LIMIT 1`
-	err := s.db.QueryRow(query, traderID).Scan(&r.RequestID, &r.Status, &r.Reason, &r.CreatedAt, &r.SnapshotAt, &r.SelectionMode, &r.PriceFilterEnabled, &r.MinAdvantagePct, &r.ManualMaxDisadvantagePct)
+	err := s.db.QueryRow(query, traderID).Scan(&r.RequestID, &r.Status, &r.Reason, &r.CreatedAt, &r.SnapshotAt, &r.SelectionMode, &r.PriceFilterEnabled, &r.MinAdvantagePct, &r.ManualMaxDisadvantagePct, &r.WaitForPrice, &r.PriceWaitHours, &r.PriceWaitUntil)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -446,11 +479,13 @@ func (s *CopyTradeStore) SealCurrentPositionCopy(traderID, leaderID string, sour
 	defer tx.Rollback()
 	var request, account, selectionMode string
 	var generation int64
-	err = tx.QueryRow(`SELECT r.request_id,t.exchange_id,t.lifecycle_generation,r.selection_mode FROM copy_trade_current_position_requests r JOIN traders t ON t.id=r.trader_id
+	var waitForPrice bool
+	var waitHours float64
+	err = tx.QueryRow(`SELECT r.request_id,t.exchange_id,t.lifecycle_generation,r.selection_mode,r.wait_for_price,r.price_wait_hours FROM copy_trade_current_position_requests r JOIN traders t ON t.id=r.trader_id
  JOIN copy_trade_configs c ON c.trader_id=t.id WHERE r.trader_id=? AND r.status='PENDING' AND r.provider IN ('okx','followcoin','binance','hyperliquid') AND r.leader_id=? AND r.source_generation=?
  AND r.exchange_id=t.exchange_id AND c.provider_type=r.provider AND c.leader_id=r.leader_id AND c.source_generation=r.source_generation
  AND t.lifecycle_status='RUNNING' AND t.is_running=1 AND t.decision_mode='copy_trade' AND t.lifecycle_generation>r.saved_generation
- AND EXISTS(SELECT 1 FROM trader_lifecycle_events e WHERE e.trader_id=t.id AND e.generation=t.lifecycle_generation AND e.reason_code='OPERATOR_START')`, traderID, leaderID, sourceGeneration).Scan(&request, &account, &generation, &selectionMode)
+ AND EXISTS(SELECT 1 FROM trader_lifecycle_events e WHERE e.trader_id=t.id AND e.generation=t.lifecycle_generation AND e.reason_code='OPERATOR_START')`, traderID, leaderID, sourceGeneration).Scan(&request, &account, &generation, &selectionMode, &waitForPrice, &waitHours)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -458,12 +493,12 @@ func (s *CopyTradeStore) SealCurrentPositionCopy(traderID, leaderID string, sour
 		return err
 	}
 	selected := selectionMode == CurrentCopySelectionSelected
+	byID := map[string]int64{}
 	if selected {
 		chosen, err := currentCopySelection(tx, request)
 		if err != nil {
 			return err
 		}
-		byID := map[string]int64{}
 		for _, sel := range chosen {
 			byID[sel.LeaderPosID] = sel.OpenedMS
 		}
@@ -484,6 +519,11 @@ func (s *CopyTradeStore) SealCurrentPositionCopy(traderID, leaderID string, sour
 		if p.Reason != "" {
 			status = "SKIPPED"
 		}
+		// A chosen position that only missed the price rule waits for its price
+		// instead of being skipped; it is promoted to READY when the rule is met.
+		if _, chosen := byID[p.LeaderPosID]; waitForPrice && p.Reason == "PRICE_NOT_FAVORABLE" && (!selected || chosen) {
+			status, p.Reason = CurrentCopyTaskWaiting, "PRICE_WAITING"
+		}
 		if _, err = tx.Exec(`INSERT INTO copy_trade_current_position_tasks(request_id,trader_id,leader_pos_id,symbol,side,margin_mode,opened_ms,source_size,entry_price,reference_price,notional,leverage,status,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, request, traderID, p.LeaderPosID, p.Symbol, p.Side, p.MarginMode, p.OpenedMS, p.Size, p.EntryPrice, p.ReferencePrice, p.Notional, p.Leverage, status, p.Reason); err != nil {
 			return err
 		}
@@ -500,11 +540,7 @@ func (s *CopyTradeStore) SealCurrentPositionCopy(traderID, leaderID string, sour
 			}
 			continue
 		}
-		if _, err = tx.Exec(`INSERT INTO copy_trade_position_mappings(trader_id,leader_pos_id,leader_id,symbol,side,margin_mode,status,source_revision,last_known_size,opened_at)
- VALUES(?,?,?,?,?,?,'copy_pending',1,?,CURRENT_TIMESTAMP) ON CONFLICT(trader_id,leader_pos_id) DO UPDATE SET status='copy_pending',last_known_size=excluded.last_known_size,updated_at=CURRENT_TIMESTAMP`, traderID, p.LeaderPosID, leaderID, p.Symbol, p.Side, p.MarginMode, p.Size); err != nil {
-			return err
-		}
-		if _, err = tx.Exec(`UPDATE copy_trade_follow_groups SET ignored=0,conflict_reason='',version=version+1 WHERE trader_id=? AND account_id=? AND symbol=? AND side=? AND source_ended=0 AND NOT paused AND NOT risk_blocked AND entry_block_reason='' AND conflict_reason IN ('','GROUP_PARTICIPATION_CONFLICT')`, traderID, account, p.Symbol, p.Side); err != nil {
+		if err = authorizeCurrentCopyTaskTx(tx, traderID, leaderID, account, p); err != nil {
 			return err
 		}
 	}
@@ -512,13 +548,91 @@ func (s *CopyTradeStore) SealCurrentPositionCopy(traderID, leaderID string, sour
 	if len(positions) == 0 {
 		reason = "NO_CURRENT_POSITIONS"
 	}
-	if _, err = tx.Exec(`UPDATE copy_trade_current_position_requests SET status='SEALED',reason=?,start_generation=?,snapshot_at=? WHERE request_id=? AND status='PENDING'`, reason, generation, observed.UTC().Format(time.RFC3339Nano), request); err != nil {
+	waitUntil := ""
+	if waitForPrice {
+		if waitHours <= 0 {
+			waitHours = CurrentCopyPriceWaitHoursDefault
+		}
+		waitUntil = observed.Add(time.Duration(waitHours * float64(time.Hour))).UTC().Format(time.RFC3339Nano)
+	}
+	if _, err = tx.Exec(`UPDATE copy_trade_current_position_requests SET status='SEALED',reason=?,start_generation=?,snapshot_at=?,price_wait_until=? WHERE request_id=? AND status='PENDING'`, reason, generation, observed.UTC().Format(time.RFC3339Nano), waitUntil, request); err != nil {
 		return err
 	}
 	if err = refreshCurrentPositionCopyTx(tx, traderID); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// authorizeCurrentCopyTaskTx grants a READY task its pending mapping and opens
+// its direction's ignored follow group, as one step of a seal or promotion.
+func authorizeCurrentCopyTaskTx(tx *sql.Tx, traderID, leaderID, account string, p CurrentPositionCopyTask) error {
+	if _, err := tx.Exec(`INSERT INTO copy_trade_position_mappings(trader_id,leader_pos_id,leader_id,symbol,side,margin_mode,status,source_revision,last_known_size,opened_at)
+ VALUES(?,?,?,?,?,?,'copy_pending',1,?,CURRENT_TIMESTAMP) ON CONFLICT(trader_id,leader_pos_id) DO UPDATE SET status='copy_pending',last_known_size=excluded.last_known_size,updated_at=CURRENT_TIMESTAMP`, traderID, p.LeaderPosID, leaderID, p.Symbol, p.Side, p.MarginMode, p.Size); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE copy_trade_follow_groups SET ignored=0,conflict_reason='',version=version+1 WHERE trader_id=? AND account_id=? AND symbol=? AND side=? AND source_ended=0 AND NOT paused AND NOT risk_blocked AND entry_block_reason='' AND conflict_reason IN ('','GROUP_PARTICIPATION_CONFLICT')`, traderID, account, p.Symbol, p.Side)
+	return err
+}
+
+// PromoteWaitingCurrentPositionCopy authorizes one WAITING task from a fresh
+// preview once its price meets the request's rule. Every other position of the
+// preview counts as not chosen now, so the direction-group rule still holds:
+// a direction is copied completely or not at all. The task takes the fresh
+// size, entry, anchor and sizing, and the request's copy window restarts at
+// observed. It returns "" when promoted, otherwise the reason the position
+// cannot be authorized now; nothing is written in that case.
+func (s *CopyTradeStore) PromoteWaitingCurrentPositionCopy(traderID, leaderID string, taskID int64, preview []CurrentPositionCopyTask, observed time.Time) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var request, account, posID string
+	err = tx.QueryRow(`SELECT r.request_id,owner.exchange_id,t.leader_pos_id FROM copy_trade_current_position_tasks t JOIN copy_trade_current_position_requests r ON r.request_id=t.request_id
+ JOIN traders owner ON owner.id=t.trader_id JOIN copy_trade_configs cfg ON cfg.trader_id=owner.id
+ WHERE t.id=? AND t.trader_id=? AND t.status='WAITING' AND r.status='SEALED' AND r.leader_id=? AND r.start_generation=owner.lifecycle_generation AND owner.lifecycle_status='RUNNING'
+ AND owner.exchange_id=r.exchange_id AND owner.decision_mode='copy_trade' AND cfg.provider_type=r.provider AND cfg.leader_id=r.leader_id AND cfg.source_generation=r.source_generation`, taskID, traderID, leaderID).Scan(&request, &account, &posID)
+	if err == sql.ErrNoRows {
+		return "NOT_WAITING", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	positions := append([]CurrentPositionCopyTask(nil), preview...)
+	target := -1
+	for i := range positions {
+		if positions[i].LeaderPosID == posID {
+			target = i
+		} else if positions[i].Reason == "" {
+			positions[i].Reason = "NOT_SELECTED"
+		}
+	}
+	if target < 0 {
+		return "CURRENT_POSITION_COPY_EXPIRED_OR_CHANGED", nil
+	}
+	if err = validateCurrentCopyCandidatesTx(tx, traderID, leaderID, positions); err != nil {
+		return "", err
+	}
+	p := positions[target]
+	if p.Reason != "" {
+		return p.Reason, nil
+	}
+	res, err := tx.Exec(`UPDATE copy_trade_current_position_tasks SET status='READY',reason='',opened_ms=?,source_size=?,entry_price=?,reference_price=?,notional=?,leverage=? WHERE id=? AND status='WAITING'`,
+		p.OpenedMS, p.Size, p.EntryPrice, p.ReferencePrice, p.Notional, p.Leverage, taskID)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "NOT_WAITING", nil
+	}
+	if err = authorizeCurrentCopyTaskTx(tx, traderID, leaderID, account, p); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`UPDATE copy_trade_current_position_requests SET snapshot_at=? WHERE request_id=?`, observed.UTC().Format(time.RFC3339Nano), request); err != nil {
+		return "", err
+	}
+	return "", tx.Commit()
 }
 
 // An authorization may bind to exactly one durable ordinary opening intent.
@@ -660,7 +774,7 @@ func refreshCurrentPositionCopyTx(tx *sql.Tx, traderID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE copy_trade_current_position_requests SET status='DONE' WHERE trader_id=? AND status='SEALED' AND NOT EXISTS(SELECT 1 FROM copy_trade_current_position_tasks t WHERE t.request_id=copy_trade_current_position_requests.request_id AND t.status='READY')`, traderID)
+	_, err = tx.Exec(`UPDATE copy_trade_current_position_requests SET status='DONE' WHERE trader_id=? AND status='SEALED' AND NOT EXISTS(SELECT 1 FROM copy_trade_current_position_tasks t WHERE t.request_id=copy_trade_current_position_requests.request_id AND t.status IN ('READY','WAITING'))`, traderID)
 	return err
 }
 
@@ -706,7 +820,7 @@ func cancelCurrentPositionCopyTasksTx(tx *sql.Tx, traderID, reason string) error
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE copy_trade_current_position_tasks SET status='SKIPPED',reason=? WHERE trader_id=? AND status='READY' AND intent_id=0`, reason, traderID); err != nil {
+	if _, err := tx.Exec(`UPDATE copy_trade_current_position_tasks SET status='SKIPPED',reason=? WHERE trader_id=? AND status IN ('READY','WAITING') AND intent_id=0`, reason, traderID); err != nil {
 		return err
 	}
 	return refreshCurrentPositionCopyTx(tx, traderID)

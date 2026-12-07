@@ -181,6 +181,9 @@ type CopyTradeConfig struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	// 价格未达最低优势、但劣势不超过该百分比的仓位可被逐仓手动勾选复制。
 	CopyCurrentManualMaxDisadvantagePct *float64 `json:"copy_current_manual_max_disadvantage_pct,omitempty"`
+	// 勾选但价格未达最低优势的仓位：启动后等待价格达标再自动复制，最长等待小时数。
+	CopyCurrentWaitForPrice   *bool    `json:"copy_current_wait_for_price,omitempty"`
+	CopyCurrentPriceWaitHours *float64 `json:"copy_current_price_wait_hours,omitempty"`
 	// 按领航员价格择价执行与超额纠偏（copy_trade_execution_prefs 表）。nil = 未提供。
 	CopyPriceToleranceMajorPct   *float64 `json:"copy_price_tolerance_major_pct,omitempty"`
 	CopyPriceToleranceAltPct     *float64 `json:"copy_price_tolerance_alt_pct,omitempty"`

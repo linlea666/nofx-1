@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 import { httpClient } from '../lib/httpClient'
 import {
+  DEFAULT_PRICE_WAIT_HOURS,
   MANUAL_MAX_DISADVANTAGE_CEILING_PCT,
+  PRICE_WAIT_HOURS_MAX,
+  PRICE_WAIT_HOURS_MIN,
   priceSkipNote,
 } from '../lib/currentPositionCopy'
 import type {
@@ -17,6 +20,8 @@ export interface CurrentPositionCopyOptions {
   priceFilterEnabled?: boolean
   minAdvantagePct?: number
   manualMaxDisadvantagePct?: number
+  waitForPrice?: boolean
+  priceWaitHours?: number
 }
 
 const directionKey = (row: CurrentPositionCopyRow) =>
@@ -34,14 +39,22 @@ const isSelected = (
 
 // A manually picked row below the minimum advantage carries an explicit
 // acceptance; the backend then rechecks it against the manual tolerance.
+// While waiting for price it carries none: it waits for the minimum instead.
 const toSelection = (
-  rows: CurrentPositionCopyRow[]
+  rows: CurrentPositionCopyRow[],
+  waiting = false
 ): CurrentPositionCopySelection[] =>
   rows.map((row) => ({
     leader_pos_id: row.leader_pos_id,
     opened_ms: row.opened_ms ?? 0,
-    ...(row.price_manual_only ? { accept_unfavorable: true } : {}),
+    ...(row.price_manual_only && !waiting ? { accept_unfavorable: true } : {}),
   }))
+
+// Rows that only missed the price rule; with price waiting they can be picked
+// and are copied once their price meets the minimum advantage.
+const missesPriceOnly = (row: CurrentPositionCopyRow) =>
+  row.price_manual_only === true ||
+  (row.status === 'SKIPPED' && row.reason === 'PRICE_NOT_FAVORABLE')
 
 const reasons: Record<string, string> = {
   SOURCE_IDENTITY_UNAVAILABLE: '源仓身份不完整',
@@ -67,6 +80,8 @@ const reasons: Record<string, string> = {
   OPERATOR_CANCELLED: '已取消',
   OPERATOR_REPLACED: '已重新登记',
   TRADER_STOPPED: '交易员已停止',
+  PRICE_WAITING: '等待价格达标后自动复制',
+  PRICE_WAIT_EXPIRED: '等待超时，未复制（下次可再选）',
 }
 const statuses: Record<string, string> = {
   PENDING: '待下次手动启动',
@@ -74,6 +89,7 @@ const statuses: Record<string, string> = {
   DONE: '本次复制已结束',
   CANCELLED: '本次复制已取消',
   READY: '符合复制条件',
+  WAITING: '等待价格达标',
   SKIPPED: '已跳过',
   RESERVED: '准备执行',
   SUBMITTED: '已提交，等待回执',
@@ -99,6 +115,8 @@ export function CurrentPositionCopyControl({
   priceFilterEnabled = false,
   minAdvantagePct = 0,
   manualMaxDisadvantagePct = 0,
+  waitForPrice = false,
+  priceWaitHours = DEFAULT_PRICE_WAIT_HOURS,
   onOptionsChange,
 }: {
   enabled: boolean
@@ -115,6 +133,8 @@ export function CurrentPositionCopyControl({
   priceFilterEnabled?: boolean
   minAdvantagePct?: number
   manualMaxDisadvantagePct?: number
+  waitForPrice?: boolean
+  priceWaitHours?: number
   onOptionsChange?: (options: CurrentPositionCopyOptions) => void
 }) {
   const [preview, setPreview] = useState<CurrentPositionCopyPreview>()
@@ -181,6 +201,10 @@ export function CurrentPositionCopyControl({
   ])
   const rows = preview?.positions ?? []
   const readyRows = rows.filter((row) => row.status === 'READY')
+  const waiting = waitForPrice && priceFilterEnabled
+  const selectable = (row: CurrentPositionCopyRow) =>
+    row.status === 'READY' || (waiting && missesPriceOnly(row))
+  const selectableRows = rows.filter(selectable)
   // Directions with a price-below-minimum leg are only copied when picked by
   // hand (a direction is copied completely or not at all).
   const manualDirections = new Set(
@@ -196,19 +220,20 @@ export function CurrentPositionCopyControl({
         ),
       })
   }, [enabled, preview])
-  const chosen = readyRows.filter((row) => isSelected(row, selection))
+  const chosen = selectableRows.filter((row) => isSelected(row, selection))
+  const chosenWaiting = waiting ? chosen.filter(missesPriceOnly).length : 0
   const total = chosen.reduce((sum, row) => sum + row.estimated_notional, 0)
   // Same symbol+side legs must be copied together (direction-group rule).
   const toggleDirection = (row: CurrentPositionCopyRow, checked: boolean) => {
     if (!onOptionsChange) return
-    const group = readyRows.filter(
+    const group = selectableRows.filter(
       (other) => directionKey(other) === directionKey(row)
     )
     const rest = (selection ?? []).filter(
       (item) => !group.some((g) => g.leader_pos_id === item.leader_pos_id)
     )
     onOptionsChange({
-      selection: checked ? [...rest, ...toSelection(group)] : rest,
+      selection: checked ? [...rest, ...toSelection(group, waiting)] : rest,
     })
   }
   return (
@@ -282,7 +307,7 @@ export function CurrentPositionCopyControl({
                   min={0}
                   max={MANUAL_MAX_DISADVANTAGE_CEILING_PCT}
                   value={manualMaxDisadvantagePct}
-                  disabled={disabled || !priceFilterEnabled}
+                  disabled={disabled || !priceFilterEnabled || waiting}
                   onChange={(event) => {
                     const value = Number(event.target.value)
                     if (Number.isFinite(value))
@@ -296,6 +321,58 @@ export function CurrentPositionCopyControl({
                 做多现价低于领航员均价、做空现价高于均价为优势；启动时和下单前各检查一次。未达最低优势但劣势不超过「手选最大劣势」的仓位默认不勾，可手动勾选（设为
                 0 关闭）。
               </span>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-[#F0B90B] disabled:opacity-30"
+                  checked={waitForPrice}
+                  disabled={disabled || !priceFilterEnabled}
+                  onChange={(event) => {
+                    // Keep the operator's ticks; only the acceptance of a
+                    // worse price depends on waiting, and rows that can only
+                    // wait drop out when waiting is turned off.
+                    const next = event.target.checked && priceFilterEnabled
+                    const kept = rows.filter(
+                      (row) =>
+                        (row.status === 'READY' ||
+                          (next && missesPriceOnly(row))) &&
+                        isSelected(row, selection)
+                    )
+                    onOptionsChange({
+                      waitForPrice: event.target.checked,
+                      selection:
+                        selection === undefined
+                          ? undefined
+                          : toSelection(kept, next),
+                    })
+                  }}
+                />
+                价格未达标时等待，达标后自动复制
+              </label>
+              <label className="flex items-center gap-1">
+                最长等待
+                <input
+                  type="number"
+                  step="1"
+                  min={PRICE_WAIT_HOURS_MIN}
+                  max={PRICE_WAIT_HOURS_MAX}
+                  aria-label="最长等待小时数"
+                  value={priceWaitHours}
+                  disabled={disabled || !waiting}
+                  onChange={(event) => {
+                    const value = Number(event.target.value)
+                    if (Number.isFinite(value))
+                      onOptionsChange({ priceWaitHours: value })
+                  }}
+                  className="w-16 px-1 py-0.5 bg-[#1E2329] border border-[#2B3139] rounded text-[#EAECEF] disabled:opacity-50"
+                />
+                小时
+              </label>
+              {waiting && (
+                <span className="text-[#848E9C]">
+                  勾选但价格未达最低优势的仓位不会立即复制：启动后每次同步检查一次价格，达到最低优势时自动复制一次（下单前再核验一次）。领航员平仓或反手、超过最长等待或停止交易员时结束等待；等待期间「手选最大劣势」不生效，也不能登记新的复制请求。
+                </span>
+              )}
             </div>
           )}
           <button
@@ -320,8 +397,11 @@ export function CurrentPositionCopyControl({
             <>
               <p className="text-xs text-[#848E9C]">
                 快照：{new Date(preview.snapshot_at).toLocaleString()} ·
-                符合条件 {readyRows.length} 仓 · 已勾选 {chosen.length} 仓 ·
-                预计名义金额 {total.toFixed(2)}{' '}
+                符合条件 {readyRows.length} 仓 · 已勾选 {chosen.length} 仓
+                {chosenWaiting > 0
+                  ? `（其中 ${chosenWaiting} 仓等待价格）`
+                  : ''}{' '}
+                · 预计名义金额 {total.toFixed(2)}{' '}
                 USDT（非保证金，执行时按真实合约最小量取整）
               </p>
               {rows.length === 0 ? (
@@ -362,10 +442,10 @@ export function CurrentPositionCopyControl({
                                 <input
                                   type="checkbox"
                                   aria-label={`复制 ${row.symbol}`}
-                                  className="accent-[#F0B90B]"
-                                  disabled={disabled || row.status !== 'READY'}
+                                  className="accent-[#F0B90B] disabled:opacity-30 disabled:cursor-not-allowed"
+                                  disabled={disabled || !selectable(row)}
                                   checked={
-                                    row.status === 'READY' &&
+                                    selectable(row) &&
                                     isSelected(row, selection)
                                   }
                                   onChange={(event) =>
@@ -394,19 +474,24 @@ export function CurrentPositionCopyControl({
                               {row.estimated_notional.toFixed(2)}
                             </td>
                             <td className="p-2">
-                              {row.status === 'READY' && row.price_manual_only
-                                ? '价格略差，可手动勾选'
-                                : row.reason === 'PRICE_NOT_FAVORABLE' &&
-                                    advantage !== undefined
-                                  ? priceSkipNote(
-                                      advantage,
-                                      minAdvantagePct,
-                                      manualMaxDisadvantagePct
-                                    )
-                                  : reasons[row.reason] ||
-                                    statuses[row.status] ||
-                                    row.reason ||
-                                    row.status}
+                              {waiting &&
+                              missesPriceOnly(row) &&
+                              advantage !== undefined
+                                ? `优势 ${advantage >= 0 ? '+' : ''}${advantage.toFixed(2)}% 未达最低优势 ${minAdvantagePct}%：勾选后启动将等待达标再自动复制`
+                                : row.status === 'READY' &&
+                                    row.price_manual_only
+                                  ? '价格略差，可手动勾选'
+                                  : row.reason === 'PRICE_NOT_FAVORABLE' &&
+                                      advantage !== undefined
+                                    ? priceSkipNote(
+                                        advantage,
+                                        minAdvantagePct,
+                                        manualMaxDisadvantagePct
+                                      )
+                                    : reasons[row.reason] ||
+                                      statuses[row.status] ||
+                                      row.reason ||
+                                      row.status}
                             </td>
                           </tr>
                         )
@@ -425,6 +510,11 @@ export function CurrentPositionCopyControl({
             最近请求：{statuses[result.status] || result.status}
             {result.reason
               ? ` · ${reasons[result.reason] || result.reason}`
+              : ''}
+            {result.status === 'SEALED' &&
+            result.price_wait_until &&
+            result.tasks.some((task) => task.status === 'WAITING')
+              ? ` · 等待价格截止 ${new Date(result.price_wait_until).toLocaleString()}`
               : ''}
           </summary>
           <ul className="space-y-1 mt-2">

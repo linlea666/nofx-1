@@ -321,6 +321,8 @@ export interface CopyConfigRequest {
   copy_current_price_filter_enabled?: boolean
   copy_current_min_advantage_pct?: number
   copy_current_manual_max_disadvantage_pct?: number
+  copy_current_wait_for_price?: boolean
+  copy_current_price_wait_hours?: number
   current_position_copy?: CurrentPositionCopyResult
 
   atr_profile_patch?: Partial<
@@ -873,6 +875,8 @@ export interface CopyTradeConfig {
   copy_current_price_filter_enabled?: boolean
   copy_current_min_advantage_pct?: number
   copy_current_manual_max_disadvantage_pct?: number
+  copy_current_wait_for_price?: boolean
+  copy_current_price_wait_hours?: number
   current_position_copy?: CurrentPositionCopyResult
 
   trader_id: string
@@ -1859,6 +1863,9 @@ export interface CurrentPositionCopyResult {
   price_filter_enabled?: boolean
   min_advantage_pct?: number
   manual_max_disadvantage_pct?: number
+  wait_for_price?: boolean
+  price_wait_hours?: number
+  price_wait_until?: string
   selection?: CurrentPositionCopySelection[]
   tasks: CurrentPositionCopyRow[]
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"nofx/decision"
+	"nofx/logger"
 	"nofx/store"
 	"nofx/trader"
 )
@@ -261,6 +262,20 @@ func (e *Engine) anchorSealedCurrentCopy(state *AccountState, tasks []store.Curr
 	e.setCurrentCopyAnchors(anchors)
 }
 
+// addCurrentCopyAnchor fingerprints one position promoted from waiting,
+// keeping the anchors of the request's other tasks.
+func (e *Engine) addCurrentCopyAnchor(p *Position, openedMS int64) {
+	if e.config == nil || nativeSourceLifecycle(e.config.ProviderType) || p == nil || openedMS <= 0 {
+		return
+	}
+	e.currentCopyAnchorMu.Lock()
+	if e.currentCopyAnchors == nil {
+		e.currentCopyAnchors = map[string]currentCopyAnchor{}
+	}
+	e.currentCopyAnchors[p.PosID] = currentCopyAnchor{OpenedMS: openedMS, Side: string(p.Side), MarginMode: p.MarginMode, Size: p.Size, EntryPrice: p.EntryPrice}
+	e.currentCopyAnchorMu.Unlock()
+}
+
 func (e *Engine) setCurrentCopyAnchors(anchors map[string]currentCopyAnchor) {
 	e.currentCopyAnchorMu.Lock()
 	e.currentCopyAnchors = anchors
@@ -384,6 +399,13 @@ func (e *Engine) prepareCurrentPositionCopy(state *AccountState) error {
 			return err
 		}
 		e.anchorSealedCurrentCopy(state, positions)
+		if sealed, _ := e.store.CopyTrade().CurrentPositionCopy(e.traderID); sealed != nil {
+			for _, t := range sealed.Tasks {
+				if t.Status == store.CurrentCopyTaskWaiting {
+					logger.Infof("⏳ [%s] 复制当前仓位：%s %s 价格未达标，等待达标后自动复制（截止 %s）", e.traderID, t.Symbol, t.Side, sealed.PriceWaitUntil)
+				}
+			}
+		}
 		return nil
 	}
 	if request.Status != "SEALED" {
@@ -430,7 +452,98 @@ func (e *Engine) prepareCurrentPositionCopy(state *AccountState) error {
 			}
 		}
 	}
+	e.advanceWaitingCurrentCopy(state, request, positions)
 	return e.store.CopyTrade().RefreshCurrentPositionCopy(e.traderID)
+}
+
+// currentCopyWaitRetryDelay spaces out fresh previews of one waiting task: a
+// preview reads the follower account and, for Binance, the copy portfolio.
+const currentCopyWaitRetryDelay = 30 * time.Second
+
+// advanceWaitingCurrentCopy watches the WAITING tasks of a sealed request on
+// every source sync. A task ends when its position closes or changes or the
+// wait runs out; when the follower price meets the request's minimum advantage
+// against the leader's current entry, a fresh preview re-proves eligibility and
+// sizing and the task is promoted to READY with a new copy window, so the
+// ordinary one-shot path (including the pre-submit price recheck) executes it.
+// Failures here are logged and never fail the sync: following the leader,
+// above all its closes, must not wait on an optional entry.
+func (e *Engine) advanceWaitingCurrentCopy(state *AccountState, request *store.CurrentPositionCopy, positions map[string]*Position) {
+	now := time.Now()
+	deadline, deadlineErr := time.Parse(time.RFC3339Nano, request.PriceWaitUntil)
+	var fresh []store.CurrentPositionCopyTask
+	for _, task := range request.Tasks {
+		if task.Status != store.CurrentCopyTaskWaiting {
+			continue
+		}
+		p := positions[task.LeaderPosID]
+		reason := ""
+		switch {
+		case p == nil || !positiveFinite(p.Size) || string(p.Side) != task.Side || p.MarginMode != task.MarginMode ||
+			(nativeSourceLifecycle(e.config.ProviderType) && p.OpenedMS != task.OpenedMS):
+			reason = "CURRENT_POSITION_COPY_EXPIRED_OR_CHANGED"
+		case deadlineErr != nil || now.After(deadline):
+			reason = "PRICE_WAIT_EXPIRED"
+		}
+		if reason != "" {
+			if err := e.store.CopyTrade().SkipCurrentPositionCopyTask(task.ID, reason); err != nil {
+				logger.Warnf("⚠️ [%s] 复制当前仓位：结束等待 %s 失败: %v", e.traderID, task.Symbol, err)
+			} else {
+				logger.Infof("⏹️ [%s] 复制当前仓位：%s %s 结束等待（%s）", e.traderID, task.Symbol, task.Side, reason)
+			}
+			continue
+		}
+		if e.currentCopyPrice == nil || e.currentCopyPreview == nil || now.Before(e.currentCopyWaitRetry[task.ID]) {
+			continue
+		}
+		price, err := e.currentCopyPrice(p.Symbol)
+		if err != nil {
+			continue
+		}
+		if advantage, ok := currentCopyAdvantagePct(task.Side, p.EntryPrice, price); !ok || advantage < request.MinAdvantagePct {
+			continue
+		}
+		if e.currentCopyWaitRetry == nil {
+			e.currentCopyWaitRetry = map[int64]time.Time{}
+		}
+		e.currentCopyWaitRetry[task.ID] = now.Add(currentCopyWaitRetryDelay)
+		if fresh == nil {
+			if fresh, err = e.currentCopyPreview(state); err != nil {
+				fresh = nil
+				logger.Warnf("⚠️ [%s] 复制当前仓位：%s 价格达标但预览失败，稍后重试: %v", e.traderID, task.Symbol, err)
+				continue
+			}
+		}
+		var row *store.CurrentPositionCopyTask
+		for i := range fresh {
+			if fresh[i].LeaderPosID == task.LeaderPosID {
+				row = &fresh[i]
+			}
+		}
+		if row == nil {
+			continue
+		}
+		advantage, ok := currentCopyAdvantagePct(row.Side, row.EntryPrice, row.ReferencePrice)
+		if !ok || advantage < request.MinAdvantagePct {
+			continue
+		}
+		reason, err = e.store.CopyTrade().PromoteWaitingCurrentPositionCopy(e.traderID, e.config.LeaderID, task.ID, fresh, now)
+		switch {
+		case err != nil:
+			logger.Warnf("⚠️ [%s] 复制当前仓位：%s 授权失败，稍后重试: %v", e.traderID, task.Symbol, err)
+		case reason == "":
+			e.addCurrentCopyAnchor(p, row.OpenedMS)
+			logger.Infof("📈 [%s] 复制当前仓位：%s %s 价格达标（优势 %.3f%% ≥ %.3f%%），自动复制", e.traderID, task.Symbol, task.Side, advantage, request.MinAdvantagePct)
+		case reason == "EXECUTION_PRICE_UNAVAILABLE" || reason == "SOURCE_VALUE_UNAVAILABLE" || reason == "NOT_WAITING":
+			// Transient, or already handled elsewhere: keep waiting.
+		default:
+			if err = e.store.CopyTrade().SkipCurrentPositionCopyTask(task.ID, reason); err != nil {
+				logger.Warnf("⚠️ [%s] 复制当前仓位：结束等待 %s 失败: %v", e.traderID, task.Symbol, err)
+			} else {
+				logger.Infof("⏹️ [%s] 复制当前仓位：%s %s 价格达标但不再符合复制条件（%s），结束等待", e.traderID, task.Symbol, task.Side, reason)
+			}
+		}
+	}
 }
 
 // currentCopyWindowExpired measures the copy window from the request's last
